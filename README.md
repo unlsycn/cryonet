@@ -2,74 +2,113 @@
 
 # Cryonet
 
-Cryonet is a decentralized networking daemon that tries to connect machines
-over direct links.
+Decentralized encrypted link layer for dynamic routing meshes.
 
-[Quick start](#quick-start) · [CLI](#cli) · [Build](#build)
+[Certificates](#certificates) · [Quick start](#quick-start) · [Routing](#routing) · [CLI](#cli) · [Build](#build)
 
 </div>
 
 ---
 
-Cryonet tries to connect every pair of nodes directly. It creates a TUN
-interface for each peer and leaves path selection to a routing protocol.
+Cryonet connects peers over encrypted UDP tunnels and exposes one point-to-point Linux TUN interface per peer (for example, `cn-r1`). Nodes discover each other and exchange handshake signaling over a WebSocket control mesh, punch through NAT with built-in STUN, and authenticate both planes with `Noise_XX` and an offline CA.
 
-Direct connectivity is not guaranteed: NAT and firewall combinations may
-prevent a pair from connecting. A routing protocol is required for end-to-end
-connectivity; Cryonet provides links, not routes.
+Cryonet provides links, not routes. Direct connectivity between every pair is opportunistic; end-to-end reachability and dynamic failover are handled by a routing daemon such as BIRD running Babel over the `cn*` interfaces, paired with `cryonet-costd` to feed live RTT and packet-loss metrics into Babel link costs.
+
+## Certificates
+
+Keep the root CA private key offline. Generate each node's X25519 keypair locally and sign only its public key:
+
+```bash
+# Create a root CA (offline)
+cryoc cert ca \
+  --name example \
+  --subnets 10.122.133.0/24 \
+  --out-crt ca.crt \
+  --out-key ca.key
+
+# Generate a keypair on the node
+cryoc cert keygen --out-key seed.key --out-pub seed.pub
+
+# Sign the node certificate (add --caps relay for transit nodes)
+cryoc cert sign \
+  --ca-crt ca.crt \
+  --ca-key ca.key \
+  --name seed \
+  --ip 10.122.133.1 \
+  --caps relay \
+  --in-pub seed.pub \
+  --out-crt seed.crt
+```
+
+Send `SIGHUP` to `cryonet` to hot-reload `--ca`, `--cert`, `--key`, and `--blocklist-file` without interrupting active sessions.
 
 ## Quick start
 
-Run the same command shape on every node:
+On a publicly reachable bootstrap node (with WebSocket and built-in STUN enabled):
 
 ```bash
 cryonet \
+  --ca ca.crt \
+  --cert seed.crt \
+  --key seed.key \
+  --network-cidr 10.122.133.0/24 \
   --listen 0.0.0.0:2333 \
-  --servers ws://seed.example.com:2333 \
-  --stun-servers stun:stun.example.com:3478
+  --stun-listen 0.0.0.0:3478
 ```
 
-`--servers` points at one or more nodes that are already reachable; at least
-one must be reachable to bootstrap the control plane. Every node also listens
-for incoming links.
+On any other node:
 
-Once the interfaces are up, run a routing protocol such as OSPF or Babel on
-them. Cryonet does not route between nodes itself, and some direct links may
-never establish. A publicly reachable node can help the routing protocol
-bridge pairs that cannot connect directly.
+```bash
+cryonet \
+  --ca ca.crt \
+  --cert laptop.crt \
+  --key laptop.key \
+  --network-cidr 10.122.133.0/24 \
+  --servers seed@ws://seed.example.com:2333 \
+  --stun-servers stun:seed.example.com:3478
+```
+
+Prefixing `--servers` with `<name>@` pins the expected certificate name of the bootstrap peer. At least one server in `--servers` must be reachable to join the control mesh.
+
+## Routing
+
+Use `--interface-prefix` to name the local TUNs (1–11 lowercase ASCII letters or digits, default `cn`). For example, `--interface-prefix senesperejo` gives peer `r1` the interface `senesperejo-r1`. To fit Linux's 15-byte limit, Cryonet keeps the prefix and abbreviates long or special names with a hash, so `lonicera` becomes `senesperejo_npm`. Preview a name with `cryoc cert inspect lonicera.crt --interface-prefix senesperejo`.
+
+Adjust BIRD and firewall rules to match both the `-` and `_` forms. The examples below use the default prefix.
+
+Each `cn*` interface is unnumbered for IPv4 and automatically receives a deterministic IPv6 link-local address (`fe80::<node_id>/64`). A typical setup binds the node's overlay IPv4 `/32` to a persistent `dummy` interface (for example `mesh0`), runs BIRD 3 Babel with `extended next hop on` (RFC 9229) over `cn*`, and enables `net.ipv4.ip_forward = 1` on relay nodes.
+
+`cryonet-costd` polls link telemetry from Cryonet's Unix control socket, renders per-interface Babel `rxcost` blocks, and triggers `birdc configure`:
+
+```bash
+cryonet-costd /run/cryonet/cryonet.ctl birdc \
+  --config /run/cryonet-costd/babel-cost.conf
+```
+
+Include `/run/cryonet-costd/babel-cost.conf` in `bird.conf` ahead of the wildcard `interface "cn*"` block so per-peer costs take precedence.
 
 ## CLI
 
-Control plane:
+Daemon inspection (`cryoc`):
 
 ```text
-cryoc links       WebSocket links between nodes
-cryoc routes      mesh routes
-cryoc igp-routes  routes learned from the routing protocol
-cryoc igp-status  routing protocol state
-cryoc nodes       known nodes
-cryoc servers     configured WebSocket servers
+cryoc info              daemon identity, certificate expiry, and configuration
+cryoc full-mesh-peers   per-peer UDP endpoints, TUN names, MTU, RTT, and loss
+cryoc links             WebSocket control links
+cryoc routes            control-plane next hops
+cryoc igp-status        control-plane IGP neighbors and timers
+cryoc nodes             discovered nodes in the mesh
 ```
 
-Data plane:
+Certificate management:
 
 ```text
-cryoc full-mesh-peers   per-peer direct paths, interfaces, and counters
+cryoc cert ca           create a self-signed Ed25519 root CA
+cryoc cert keygen       generate a node X25519 keypair
+cryoc cert sign         sign a node certificate
+cryoc cert inspect      print certificate fields and derived interface name
+cryoc cert verify       verify a certificate against a CA bundle
 ```
-
-`cryoc info` shows general daemon status.
-
-## Metrics
-
-Pass `--metrics-listen` to expose Prometheus metrics:
-
-```bash
-cryonet --metrics-listen 127.0.0.1:9101 ...
-curl http://127.0.0.1:9101/metrics
-```
-
-The endpoint exposes mesh, IGP, full-mesh, registry, and per-peer counters.
-It is disabled unless `--metrics-listen` is set.
 
 ## Build
 
@@ -77,8 +116,15 @@ It is disabled unless `--metrics-listen` is set.
 nix build .#default
 ```
 
-or:
+or with Cargo:
 
 ```bash
-cargo build --release
+cargo build --release --workspace
+cargo test --workspace
+```
+
+End-to-end Linux network-namespace integration tests (requires root and BIRD 3):
+
+```bash
+sudo test/run-netns.sh test/babel_cost_netns.sh
 ```
