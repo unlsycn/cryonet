@@ -8,10 +8,7 @@ BIN=${BIN:-$ROOT/target/release/cryonet}
 CRYOC=${CRYOC:-$ROOT/target/release/cryoc}
 UNDERLAY_MTU=${UNDERLAY_MTU:-1400}
 SHRINK_MTU=${SHRINK_MTU:-}
-PI=${PI:-0}
 PMTU_FLOOR=${PMTU_FLOOR:-}
-MPLS_HEADROOM=${MPLS_HEADROOM:-}
-MPLS_DATA=${MPLS_DATA:-}
 NETEM_DELAY=${NETEM_DELAY:-}
 NETEM_LOSS=${NETEM_LOSS:-}
 NETEM_DELAY_AFTER=${NETEM_DELAY_AFTER:-}
@@ -26,6 +23,8 @@ V2="vp2-$$"
 [ -x "$BIN" ] || { echo "missing $BIN" >&2; exit 1; }
 [ -x "$CRYOC" ] || { echo "missing $CRYOC" >&2; exit 1; }
 mkdir -p "$OUT"
+source "$ROOT/test/cert-netns-lib.sh"
+init_test_pair
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 cleanup() {
@@ -59,84 +58,77 @@ if [ ${#netem_args[@]} -gt 0 ]; then
 fi
 
 extra=()
-if [ "$PI" = 1 ]; then
-    extra+=(--enable-packet-information)
-fi
 if [ -n "$PMTU_FLOOR" ]; then
     extra+=(--pmtu-floor "$PMTU_FLOOR")
 fi
-if [ -n "$MPLS_HEADROOM" ]; then
-    extra+=(--enable-mpls --mpls-headroom "$MPLS_HEADROOM")
-fi
 
 RUST_LOG=warn ip netns exec "$NS1" "$BIN" \
-    --id 1 --interface-prefix p --listen 10.90.0.1:2333 \
+    "${NODE1_ARGS[@]}" --listen 10.90.0.1:2333 \
     --ctl-path "$OUT/n1.ctl" "${extra[@]}" >"$OUT/n1.log" 2>&1 &
 RUST_LOG=warn ip netns exec "$NS2" "$BIN" \
-    --id 2 --interface-prefix p --servers ws://10.90.0.1:2333 \
+    "${NODE2_ARGS[@]}" --servers node1@ws://10.90.0.1:2333 \
     --listen 10.90.0.2:2333 --ctl-path "$OUT/n2.ctl" "${extra[@]}" \
     >"$OUT/n2.log" 2>&1 &
 
-expected=$((UNDERLAY_MTU - 48))
-[ "$PI" = 1 ] && expected=$((expected - 4))
-[ -n "$MPLS_HEADROOM" ] && expected=$((expected - MPLS_HEADROOM))
+# IPv4 + UDP + authenticated frame.
+expected=$((UNDERLAY_MTU - 20 - 8 - 29))
+log "underlay=$UNDERLAY_MTU expected path_mtu=$expected"
 
-log "underlay=$UNDERLAY_MTU pi=$PI mpls_headroom=${MPLS_HEADROOM:-0} delay=${NETEM_DELAY:-none} loss=${NETEM_LOSS:-none} expected path_mtu=$expected"
+iface1=cn-node2
+iface2=cn-node1
+wait_for_mtu() {
+    local expected=$1
+    for _ in $(seq 1 $((WAIT * 2))); do
+        if [[ $(uapi n1 peer node2 pmtu pmtu_verified) == "$expected True" ]] \
+            && [[ $(uapi n2 peer node1 pmtu pmtu_verified) == "$expected True" ]] \
+            && ip -n "$NS1" link show "$iface1" 2>/dev/null | grep -q "mtu $expected " \
+            && ip -n "$NS2" link show "$iface2" 2>/dev/null | grep -q "mtu $expected "; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
 
-iface1=
-peers=
-for _ in $(seq 1 $((WAIT * 2))); do
-    peers=$("$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers 2>/dev/null || true)
-    iface1=$(ip -n "$NS1" -o link show | sed -n 's/.*: \(p[0-9a-z]*\):.*/\1/p' | head -1)
-    if [ -n "$iface1" ] && printf '%s' "$peers" | grep -q "confirmed"; then
-        break
-    fi
-    sleep 0.5
-done
-
-if [ -z "$iface1" ] || ! printf '%s' "$peers" | grep -q "confirmed"; then
-    log "PMTU did not converge"
+if ! wait_for_mtu "$expected"; then
+    log "PMTU did not converge to $expected"
     cat "$OUT/n1.log" "$OUT/n2.log"
     "$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers 2>&1 || true
     exit 1
 fi
+"$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers >"$OUT/peers.txt" 2>&1
 
-peers=$("$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers 2>&1)
-printf '%s\n' "$peers" >"$OUT/peers.txt"
-log "$peers"
-if ! printf '%s' "$peers" | grep -q "$expected"; then
-    log "expected path_mtu $expected not found"
-    exit 1
+# No application traffic or link MTU changes. Discard large outer datagrams
+# at the receiver so the sender gets neither ICMP nor EMSGSIZE. Both TUNs
+# must shrink before the first periodic recheck (6 x --large-ms = 6 s).
+if [[ -z "$SHRINK_MTU$NETEM_DELAY$NETEM_LOSS" ]] && (( expected - 8 >= ${PMTU_FLOOR:-1280} )); then
+    expected=$((expected - 8))
+    for ns in "$NS1" "$NS2"; do
+        ip netns exec "$ns" nft -f - <<EOF || exit 1
+table ip pmtu {
+    chain input {
+        type filter hook input priority filter;
+        ip protocol udp ip length > $((UNDERLAY_MTU - 8)) drop
+    }
+}
+EOF
+    done
+    if ! WAIT=4 wait_for_mtu "$expected" || [[ $(uapi n1 peer node2 tx_loss_ppm) -lt 468750 ]]; then
+        log "silent shrink failed to preserve the burst penalty and confirm $expected early"
+        "$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers
+        exit 1
+    fi
+    log "silent shrink confirmed at $expected before periodic recheck"
 fi
-
-iface2=$(ip -n "$NS2" -o link show | sed -n 's/.*: \(p[0-9a-z]*\):.*/\1/p' | head -1)
-[ -n "$iface2" ] || { log "missing TUN on node2"; exit 1; }
 
 ip -n "$NS1" addr add 10.100.0.1/24 dev "$iface1"
 ip -n "$NS1" link set "$iface1" up
 ip -n "$NS2" addr add 10.100.0.2/24 dev "$iface2"
 ip -n "$NS2" link set "$iface2" up
 
-if [ -n "$MPLS_DATA" ]; then
-    ip -n "$NS2" addr add 10.99.0.1/32 dev lo
-    if ! ip -n "$NS2" -f mpls route add 100 dev lo; then
-        log "failed to install MPLS route on node2"
-        exit 1
-    fi
-    if ! ip -n "$NS1" route add 10.99.0.1/32 encap mpls 100 via 10.100.0.2 dev "$iface1"; then
-        log "failed to install MPLS encap route on node1"
-        exit 1
-    fi
-    if ! ip netns exec "$NS1" ping -c 3 -W 2 10.99.0.1 >"$OUT/ping-mpls.txt" 2>&1; then
-        log "MPLS data path ping failed"
-        cat "$OUT/ping-mpls.txt"
-        exit 1
-    fi
-    log "MPLS labeled data path OK"
-fi
 
 ping_ok() {
-    ip netns exec "$NS1" ping -c 3 -W 2 -M do -s "$1" 10.100.0.2 >"$OUT/ping-$1.txt" 2>&1
+    ip netns exec "$NS1" ping -c 3 -W 2 -M "do" -s "$1" 10.100.0.2 >"$OUT/ping-$1.txt" 2>&1
 }
 if ! ping_ok $((expected - 28)); then
     log "ping at path_mtu failed"
@@ -156,7 +148,7 @@ fi
 
 if [ -n "$SHRINK_MTU" ]; then
     log "shrinking underlay to $SHRINK_MTU and waiting for black-hole detection"
-    ip netns exec "$NS1" ping -i 0.2 -W 1 -M do -s $((expected - 28)) 10.100.0.2 \
+    ip netns exec "$NS1" ping -i 0.2 -W 1 -M "do" -s $((expected - 28)) 10.100.0.2 \
         >"$OUT/ping-shrink-before.txt" 2>&1 &
     shrink_ping=$!
     sleep 2
@@ -168,17 +160,9 @@ if [ -n "$SHRINK_MTU" ]; then
     ip -n "$NS1" link set "$V1" mtu "$SHRINK_MTU"
     ip -n "$NS2" link set "$V2" mtu "$SHRINK_MTU"
 
-    new_expected=$((SHRINK_MTU - 48 - PI * 4 - ${MPLS_HEADROOM:-0}))
+    new_expected=$((SHRINK_MTU - 20 - 8 - 29))
     converged=0
-    for _ in $(seq 1 $((WAIT * 2))); do
-        peers=$("$CRYOC" -c "$OUT/n1.ctl" full-mesh-peers 2>/dev/null || true)
-        if printf '%s' "$peers" | grep -q "$new_expected" \
-            && printf '%s' "$peers" | grep -q "confirmed"; then
-            converged=1
-            break
-        fi
-        sleep 0.5
-    done
+    wait_for_mtu "$new_expected" && converged=1
     kill "$shrink_ping" 2>/dev/null
     wait "$shrink_ping" 2>/dev/null
     if [ "$converged" -ne 1 ]; then
@@ -202,5 +186,5 @@ if [ -n "$SHRINK_MTU" ]; then
     log "black-hole detection and re-probe OK"
 fi
 
-log "pmtu convergence, ICMP feedback, and data path OK"
+log "PMTU convergence, kernel feedback, and data path OK"
 cat "$OUT/peers.txt"

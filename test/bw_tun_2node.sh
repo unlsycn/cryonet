@@ -45,6 +45,8 @@ TA=10.100.0.1
 TB=10.100.0.2
 
 mkdir -p "$OUT"
+source "$ROOT/test/cert-netns-lib.sh"
+init_test_pair
 exec > >(tee -a "$OUT/run.log") 2>&1
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 now() { date +%s%N; }
@@ -88,7 +90,7 @@ snapshot_cpu() { # tag
         local pid=${NODE_PID[$i]:-}
         [ -n "$pid" ] && echo "$i $pid $(( $(proc_cpu "$pid") ))" >>"$OUT/cpu-$tag.before"
     done
-    while read -r cpu user nice system idle iowait irq softirq steal guest guest_nice; do
+    while read -r cpu user nice system idle iowait irq softirq steal _; do
         [[ "$cpu" =~ ^cpu[0-9]+$ ]] && echo "${cpu#cpu} $((user+nice+system+irq+softirq+steal)) $((idle+iowait))" >>"$OUT/cores-$tag.before"
     done </proc/stat
 }
@@ -100,7 +102,7 @@ snapshot_cpu_after() { # tag elapsed_ns
         [ -n "$pid" ] && echo "$i $pid $(( $(proc_cpu "$pid") ))" >>"$OUT/cpu-$tag.after"
     done
     : >"$OUT/cores-$tag.after"
-    while read -r cpu user nice system idle iowait irq softirq steal guest guest_nice; do
+    while read -r cpu user nice system idle iowait irq softirq steal _; do
         [[ "$cpu" =~ ^cpu[0-9]+$ ]] && echo "${cpu#cpu} $((user+nice+system+irq+softirq+steal)) $((idle+iowait))" >>"$OUT/cores-$tag.after"
     done </proc/stat
     awk -v e="$elapsed_ns" -v c="$CLK" '
@@ -158,7 +160,7 @@ run_iperf() { # tag ns_client ns_server cpu_client cpu_server target extra...
     local t0 t1
     snapshot_cpu "iperf-$tag"
     t0=$(now)
-    ip netns exec "$cns" taskset -c "$cpcpu" "$IPERF3" -c "$target" -t "$DURATION" -O 1 -i 0 "$@" >"$OUT/iperf-$tag.log" 2>&1 || log "WARN iperf $tag failed"
+    ip netns exec "$cns" taskset -c "$cpcpu" "$IPERF3" -c "$target" -t "$DURATION" -O 1 -i 0 "$@" >"$OUT/iperf-$tag.log" 2>&1 || { cat "$OUT/iperf-$tag.log" >&2; exit 1; }
     t1=$(now)
     snapshot_cpu_after "iperf-$tag" "$((t1 - t0))"
     stop_iperf_server
@@ -212,15 +214,16 @@ if [ "$BASE_UDP" = 1 ]; then
 fi
 
 EXTRA=()
-MODE_ARGS=(--interface-prefix cn)
+
 
 start_node() { # ns id ctl cpu [server]
     local ns=$1 id=$2 ctl=$3 cpu=$4 srv=${5:-}
     local args=() extra_args=()
+    node_identity_args "node$id"
     [ -n "$srv" ] && args=(--servers "$srv")
     [ -n "$CRYONET_ARGS" ] && read -ra extra_args <<<"$CRYONET_ARGS"
     ip netns exec "$ns" env ${WORKERS:+TOKIO_WORKER_THREADS=$WORKERS} RUST_LOG="${RUST_LOG:-info}" \
-        taskset -c "$cpu" "$BIN" "${MODE_ARGS[@]}" \
+        taskset -c "$cpu" "$BIN" "${IDENTITY_ARGS[@]}" \
         --listen 0.0.0.0:2333 --ctl-path "$ctl" "${args[@]}" "${EXTRA[@]}" "${extra_args[@]}" \
         >"$OUT/node$id.log" 2>&1 &
     NODE_PID[$id]=$!
@@ -235,8 +238,8 @@ link_up() { # ns dev
 
 log "starting node 1 and 2 (mode=$MODE)"
 start_node "$NS1" 1 "$OUT/a.ctl" "$CPU1"
-start_node "$NS2" 2 "$OUT/b.ctl" "$CPU2" "ws://$A:2333"
-IF1= IF2=
+start_node "$NS2" 2 "$OUT/b.ctl" "$CPU2" "node1@ws://$A:2333"
+IF1="" IF2=""
 for _ in $(seq 1 300); do
     IF1=$(cryonet_iface "$NS1")
     IF2=$(cryonet_iface "$NS2")

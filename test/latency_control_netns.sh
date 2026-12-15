@@ -22,6 +22,8 @@ C2=lath2c2-$$
 [ -x "$BIN" ] || { echo "missing $BIN" >&2; exit 1; }
 [ -x "$CRYOC" ] || { echo "missing $CRYOC" >&2; exit 1; }
 mkdir -p "$OUT"
+source "$ROOT/test/cert-netns-lib.sh"
+init_test_pair
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 cleanup() {
@@ -60,21 +62,19 @@ for i in 0 1; do
     fi
 done
 
-RUST_LOG=warn ip netns exec "$NS1" "$BIN" --id 1 \
+RUST_LOG=warn ip netns exec "$NS1" "$BIN" "${NODE1_ARGS[@]}" \
     --listen 0.0.0.0:2333 --ctl-path "$OUT/a.ctl" \
     --candidate-filter-prefixes 0.0.0.0/0,::/0 >"$OUT/node1.log" 2>&1 &
-RUST_LOG=warn ip netns exec "$NS2" "$BIN" --id 2 \
-    --servers "ws://$NET.1:2333" --listen 0.0.0.0:2333 \
+RUST_LOG=warn ip netns exec "$NS2" "$BIN" "${NODE2_ARGS[@]}" \
+    --servers "node1@ws://$NET.1:2333" --listen 0.0.0.0:2333 \
     --ctl-path "$OUT/b.ctl" \
     --candidate-filter-prefixes 0.0.0.0/0,::/0 >"$OUT/node2.log" 2>&1 &
 
 r1=0
 r2=0
 for _ in $(seq 1 60); do
-    r1=$(timeout 3 "$CRYOC" -c "$OUT/a.ctl" stats 2>/dev/null \
-        | sed -n 's/^  MESH .*routes \([0-9][0-9]*\).*/\1/p')
-    r2=$(timeout 3 "$CRYOC" -c "$OUT/b.ctl" stats 2>/dev/null \
-        | sed -n 's/^  MESH .*routes \([0-9][0-9]*\).*/\1/p')
+    r1=$(uapi a routes)
+    r2=$(uapi b routes)
     if [ "${r1:-0}" -ge 1 ] && [ "${r2:-0}" -ge 1 ]; then
         break
     fi
@@ -86,12 +86,13 @@ if [ "${r1:-0}" -lt 1 ] || [ "${r2:-0}" -lt 1 ]; then
     exit 1
 fi
 
+peer=$(cert_field "$CERT_DIR/node2.crt" node_id)
 ok=0
 fail=0
 : >"$OUT/pings.txt"
 for _ in $(seq 1 "$COUNT"); do
     t0=$(date +%s%N)
-    if timeout 5 "$CRYOC" -c "$OUT/a.ctl" ping 2 >/dev/null 2>&1; then
+    if timeout 5 "$CRYOC" -c "$OUT/a.ctl" ping "$peer" >/dev/null 2>&1; then
         ok=$((ok + 1))
     else
         fail=$((fail + 1))
@@ -107,3 +108,4 @@ awk -v d="$DELAY" -v ok="$ok" -v fail="$fail" \
              d, ok, fail, n, min / 1000, (n ? sum / n / 1000 : 0), max / 1000
      }' "$OUT/pings.txt" | tee "$OUT/summary.txt"
 log "out=$OUT"
+[ "$fail" -eq 0 ]

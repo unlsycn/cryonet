@@ -5,8 +5,7 @@
 #
 # Env: N, TOPO=star|tree|hubs, HUBS (hub count), MODE=all|one (leaf attachment),
 #      DELAY (e.g. 50ms), LOSS (e.g. 1%), HOLD, STABLE,
-#      MAX_WAIT, POLL, OUT, BIN, CRYOC, TOKIO_WORKER_THREADS,
-#      TOKEN (enables mutual link authentication)
+#      MAX_WAIT, POLL, OUT, BIN, CRYOC, TOKIO_WORKER_THREADS
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,9 +20,6 @@ EDGE=${EDGE:-2}
 BORDER=${BORDER:-leaf}
 DELAY=${DELAY:-}
 LOSS=${LOSS:-}
-TOKEN=${TOKEN:-}
-AUTH=off
-[ -n "$TOKEN" ] && AUTH=on
 HOLD=${HOLD:-30}
 STABLE=${STABLE:-15}
 MAX_WAIT=${MAX_WAIT:-300}
@@ -33,7 +29,8 @@ WORKERS=${TOKIO_WORKER_THREADS:-1}
 OUT=${OUT:-$ROOT/test/results/control-plane-n$N-$(date +%H%M%S)}
 
 BR=crbr0
-NET=10.200.0
+source "$ROOT/test/cert-netns-lib.sh"
+CERT_DIR="$OUT/certs"
 
 # Node address: /16, 200 addresses per third octet so N can exceed 254.
 naddr() { echo "10.200.$(( ($1 - 1) / 200 )).$(( ($1 - 1) % 200 + 1 ))"; }
@@ -66,7 +63,8 @@ trap cleanup EXIT INT TERM
 [ -x "$CRYOC" ] || { echo "missing $CRYOC"; exit 1; }
 
 cleanup
-log "N=$N topo=$TOPO hubs=$HUBS mode=$MODE regions=$REGIONS edge=$EDGE border=$BORDER delay=${DELAY:-none} loss=${LOSS:-none} auth=$AUTH workers=$WORKERS out=$OUT"
+init_test_ca "$CERT_DIR" || exit 1
+log "N=$N topo=$TOPO hubs=$HUBS mode=$MODE regions=$REGIONS edge=$EDGE border=$BORDER delay=${DELAY:-none} loss=${LOSS:-none} workers=$WORKERS out=$OUT"
 
 ip link add "$BR" type bridge
 ip link set "$BR" up
@@ -88,25 +86,27 @@ for i in $(seq 1 "$N"); do
 done
 log "netns + bridge ready"
 
+server() { echo "node$1@ws://$(naddr "$1"):2333"; }
+
 start_node() {
     local i=$1 h r start prev pstart j size args=()
     case "$TOPO" in
         tree)
-            [ "$i" -gt 1 ] && args=(--servers "ws://$(naddr $((i / 2))):2333")
+            [ "$i" -gt 1 ] && args=(--servers "$(server $((i / 2)))")
             ;;
         hubs)
             # Nodes 1..HUBS are meshed together; leaves attach either to every
             # hub (MODE=all) or to a single hub (MODE=one, round-robin).
             if [ "$i" -le "$HUBS" ]; then
                 for h in $(seq 1 $((i - 1))); do
-                    args+=(--servers "ws://$(naddr "$h"):2333")
+                    args+=(--servers "$(server "$h")")
                 done
             elif [ "$MODE" = one ]; then
                 h=$(( (i - HUBS - 1) % HUBS + 1 ))
-                args=(--servers "ws://$(naddr "$h"):2333")
+                args=(--servers "$(server "$h")")
             else
                 for h in $(seq 1 "$HUBS"); do
-                    args+=(--servers "ws://$(naddr "$h"):2333")
+                    args+=(--servers "$(server "$h")")
                 done
             fi
             ;;
@@ -123,21 +123,21 @@ start_node() {
             [ "$pend" -gt "$N" ] && pend=$N
             if [ "$h" -lt "$HUBS" ]; then
                 for j in $(seq 0 $((h - 1))); do
-                    args+=(--servers "ws://$(naddr $((start + j))):2333")
+                    args+=(--servers "$(server $((start + j)))")
                 done
                 if [ "$BORDER" = hub ] && [ "$h" -lt "$EDGE" ]; then
                     prev=$(( (r + REGIONS - 1) % REGIONS ))
                     pstart=$(( prev * size + 1 ))
                     if [ $((pstart + h)) -le "$N" ]; then
-                        args+=(--servers "ws://$(naddr $((pstart + h))):2333")
+                        args+=(--servers "$(server $((pstart + h)))")
                     fi
                 fi
             else
                 if [ "$MODE" = one ]; then
-                    args=(--servers "ws://$(naddr $((start + (h - HUBS) % HUBS))):2333")
+                    args=(--servers "$(server $((start + (h - HUBS) % HUBS)))")
                 else
                     for j in $(seq 0 $((HUBS - 1))); do
-                        args+=(--servers "ws://$(naddr $((start + j))):2333")
+                        args+=(--servers "$(server $((start + j)))")
                     done
                 fi
                 # Border leaves also peer with the previous region's border leaf.
@@ -148,32 +148,27 @@ start_node() {
                     [ "$ppend" -gt "$N" ] && ppend=$N
                     remote=$(( pstart + HUBS + (h - HUBS) ))
                     if [ "$remote" -le "$ppend" ]; then
-                        args+=(--servers "ws://$(naddr "$remote"):2333")
+                        args+=(--servers "$(server "$remote")")
                     fi
                 fi
             fi
             ;;
         *)
-            [ "$i" -gt 1 ] && args=(--servers "ws://$(naddr 1):2333")
+            [ "$i" -gt 1 ] && args=(--servers "$(server 1)")
             ;;
     esac
-    # The daemon no longer exposes --disable-fullmesh / --disable-registry:
-    # filtering out every ICE candidate keeps the data plane from forming, so
-    # only the WebSocket control plane is exercised.
-    local auth=()
-    [ -n "$TOKEN" ] && auth=(--token "$TOKEN")
+    # Exclude every UDP candidate to isolate the control plane.
+    issue_test_node "$CERT_DIR" "node$i" "10.100.$(((i-1)/200)).$(((i-1)%200+1))" || exit 1
+    node_identity_args "node$i"
     ip netns exec "cr$i" "$BIN" \
-        --candidate-filter-prefixes 0.0.0.0/0,::/0 --listen 0.0.0.0:2333 --ctl-path "$OUT/node$i.ctl" "${args[@]}" "${auth[@]}" \
+        "${IDENTITY_ARGS[@]}" --candidate-filter-prefixes 0.0.0.0/0,::/0 --listen 0.0.0.0:2333 --ctl-path "$OUT/node$i.ctl" "${args[@]}" \
         >"$OUT/node$i.log" 2>&1 &
     T0[$i]=$(now)
     NEXT[$i]=0
 }
 
 route_count() {
-    local count
-    count=$(timeout 5 "$CRYOC" -c "$OUT/node$1.ctl" stats 2>/dev/null \
-        | sed -n 's/^  MESH .*routes \([0-9][0-9]*\).*/\1/p')
-    echo "${count:-0}"
+    uapi "node$1" routes || echo 0
 }
 
 counters() { # rx_b rx_p tx_b tx_p
@@ -286,3 +281,4 @@ awk -F, -v rmin=1e9 -v p_txp="$PEAK_TX_PPS" -v p_rxp="$PEAK_RX_PPS" -v p_txb="$P
         jm, rss/n/1024, fd/n, cpu/n, cpu_max, tx/n, rx/n, rmin, p_txb, p_txp, p_rxb, p_rxp, n
 }' "$OUT/summary.csv" | tee -a "$OUT/final.txt"
 log "converged=$CONV_DONE wall=$(secs "$T_CONV" "$T_LAST")s out=$OUT"
+[ "$CONV_DONE" = 1 ]

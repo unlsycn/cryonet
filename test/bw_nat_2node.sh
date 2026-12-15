@@ -1,21 +1,16 @@
 #!/usr/bin/env bash
 # Two-node TUN data plane behind NAT with a local STUN server.
 # Run as root: sudo test/run-netns.sh test/bw_nat_2node.sh
-# This topology exposes the client private subnet to the server, so it verifies
-# NAT connectivity rather than forcing an srflx-only path.
+# The client filters its private host candidate but still needs that socket
+# to discover and use the STUN mapping. The server has no private subnet route.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN:-$ROOT/target/release/cryonet}
 IPERF3=${IPERF3:-$(command -v iperf3 2>/dev/null || ls -d /nix/store/*-iperf-3*/bin/iperf3 2>/dev/null | head -1)}
-STUNBIN=${STUNBIN:-$(command -v turnserver 2>/dev/null || ls -d /nix/store/*coturn-*/bin/turnserver 2>/dev/null | head -1)}
-IPTABLES=${IPTABLES:-iptables}
 OUT=${OUT:-$ROOT/test/results/bw-nat-2node-$(date +%Y%m%d-%H%M%S)}
 DURATION=${DURATION:-5}
 STUN_PORT=${STUN_PORT:-3478}
-STUN_USER=${STUN_USER:-test}
-STUN_PASS=${STUN_PASS:-test}
-STUN_REALM=${STUN_REALM:-test}
 STUN_HOST=10.10.0.2
 TA=10.100.0.1
 TB=10.100.0.2
@@ -30,8 +25,9 @@ V_RTR2=nvr2-$$
 [ "$(id -u)" = 0 ] || { echo "must run as root" >&2; exit 1; }
 [ -x "$BIN" ] || { echo "missing $BIN" >&2; exit 1; }
 [ -n "$IPERF3" ] || { echo "missing iperf3" >&2; exit 1; }
-[ -n "$STUNBIN" ] || { echo "missing turnserver; set STUNBIN" >&2; exit 1; }
 mkdir -p "$OUT"
+source "$ROOT/test/cert-netns-lib.sh"
+init_test_pair
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 cryonet_iface() { # ns
@@ -73,40 +69,27 @@ ip -n "$NS_RTR" addr add 10.20.0.1/24 dev "$V_RTR2"
 ip -n "$NS_RTR" link set "$V_RTR2" up
 ip -n "$NS_CLI" route add default via 10.20.0.1
 ip netns exec "$NS_RTR" sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
-ip netns exec "$NS_RTR" "$IPTABLES" -t nat -A POSTROUTING \
-    -s 10.20.0.0/24 -o "$V_RTR1" -j MASQUERADE
-ip netns exec "$NS_RTR" "$IPTABLES" -A FORWARD -m conntrack \
-    --ctstate ESTABLISHED,RELATED -j ACCEPT
-ip netns exec "$NS_RTR" "$IPTABLES" -A FORWARD -j ACCEPT
-
-ip -n "$NS_SRV" route add 10.20.0.0/24 via 10.10.0.1
-log "start STUN server"
-ip netns exec "$NS_SRV" "$STUNBIN" \
-    -a -u "$STUN_USER:$STUN_PASS" -r "$STUN_REALM" \
-    --cli-password "$STUN_PASS" \
-    -L "$STUN_HOST" -E "$STUN_HOST" -p "$STUN_PORT" \
-    --no-tcp --no-tls --no-dtls --no-stdout-log \
-    --log-file "$OUT/stun.log" --pidfile "$OUT/stun.pid" -n \
-    >"$OUT/stun-stdout.log" 2>&1 &
-STUN_PID=$!
-sleep 1
-kill -0 "$STUN_PID" 2>/dev/null || {
-    log "STUN server failed to start"
-    tail -40 "$OUT/stun-stdout.log" 2>/dev/null
-    exit 1
+ip netns exec "$NS_RTR" nft -f - <<EOF || exit 1
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat;
+        oifname "$V_RTR1" ip saddr 10.20.0.0/24 masquerade
+    }
 }
+EOF
+
 STUN_URL="stun:$STUN_HOST:$STUN_PORT"
 
 log "start cryonet nodes"
 RUST_LOG=warn ip netns exec "$NS_SRV" "$BIN" \
-    --interface-prefix cn --listen 0.0.0.0:2333 --ctl-path "$OUT/a.ctl" \
-    --stun-servers "$STUN_URL" >"$OUT/node1.log" 2>&1 &
+    "${NODE1_ARGS[@]}" --listen 0.0.0.0:2333 --ctl-path "$OUT/a.ctl" \
+    --stun-listen "$STUN_HOST:$STUN_PORT" >"$OUT/node1.log" 2>&1 &
 RUST_LOG=warn ip netns exec "$NS_CLI" "$BIN" \
-    --interface-prefix cn --servers "ws://$STUN_HOST:2333" \
+    "${NODE2_ARGS[@]}" --servers "node1@ws://$STUN_HOST:2333" \
     --listen 0.0.0.0:2333 --ctl-path "$OUT/b.ctl" \
-    --stun-servers "$STUN_URL" >"$OUT/node2.log" 2>&1 &
+    --stun-servers "$STUN_URL" --candidate-filter-prefixes 10.20.0.0/24 >"$OUT/node2.log" 2>&1 &
 
-IF_SRV= IF_CLI=
+IF_SRV="" IF_CLI=""
 for _ in $(seq 1 180); do
     IF_SRV=$(cryonet_iface "$NS_SRV")
     IF_CLI=$(cryonet_iface "$NS_CLI")
@@ -153,6 +136,7 @@ run_iperf() {
     kill "$server_pid" 2>/dev/null
     wait "$server_pid" 2>/dev/null
     log "iperf $tag rc=$rc"
+    [ "$rc" = 0 ] || exit "$rc"
     grep -E 'sender|receiver' "$OUT/iperf-$tag.log" | tail -2
 }
 

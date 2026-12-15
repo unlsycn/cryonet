@@ -5,7 +5,8 @@
 #   N=4            number of nodes (2..10)
 #   CHURN=0        restart node N this many times and check RSS/reconvergence
 #   HOLD=0         keep the mesh running this many seconds after the checks
-#   TOKEN=         shared token for mutual link authentication
+#   REKEY=1        rotate node N's certificate and verify an in-place fullmesh rekey
+#   Each run creates a private CA and node certificates under OUT/certs.
 set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,16 +15,15 @@ CRYOC=${CRYOC:-$ROOT/target/release/cryoc}
 N=${N:-4}
 CHURN=${CHURN:-0}
 HOLD=${HOLD:-0}
+REKEY=${REKEY:-1}
 WAIT_MESH=${WAIT_MESH:-120}
-TOKEN=${TOKEN:-}
-AUTH=off
-[ -n "$TOKEN" ] && AUTH=on
 OUT=${OUT:-$ROOT/test/results/fullmesh-${N}node-$(date +%Y%m%d-%H%M%S)}
 BR=br-fm-$$
 TA=10.100.0.1
 TB=10.100.0.2
-PREFIXES=(a b c d e f g h i j)
 declare -a PIDS
+source "$ROOT/test/cert-netns-lib.sh"
+CERT_DIR="$OUT/certs"
 
 [ "$(id -u)" = 0 ] || { echo "must run as root" >&2; exit 1; }
 [ -x "$BIN" ] || { echo "missing $BIN" >&2; exit 1; }
@@ -47,25 +47,26 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 start_node() {
-    local i=$1 ns="fm$1-$$" prefix=${PREFIXES[$((i - 1))]}
+    local i=$1 ns="fm$1-$$"
     local extra=()
     if [ "$i" -ne 1 ]; then
-        extra=(--servers ws://10.0.0.1:2333)
+        extra=(--servers node1@ws://10.0.0.1:2333)
     fi
-    [ -n "$TOKEN" ] && extra+=(--token "$TOKEN")
+    node_identity_args "node$i"
     RUST_LOG=warn ip netns exec "$ns" "$BIN" \
-        --id "$i" --interface-prefix "$prefix" \
+        "${IDENTITY_ARGS[@]}" \
         --listen "10.0.0.$i:2333" --ctl-path "$OUT/node$i.ctl" \
         "${extra[@]}" >"$OUT/node$i.log" 2>&1 &
     PIDS[$i]=$!
 }
 
 cleanup
+init_test_ca "$CERT_DIR" || exit 1
 ip link add "$BR" type bridge
 ip addr add 10.0.0.254/24 dev "$BR"
 ip link set "$BR" up
 
-log "N=$N auth=$AUTH"
+log "N=$N certificate-authenticated full mesh"
 for i in $(seq 1 "$N"); do
     ns="fm$i-$$"
     ip netns add "$ns"
@@ -77,6 +78,7 @@ for i in $(seq 1 "$N"); do
     ip -n "$ns" addr add "10.0.0.$i/24" dev "e$i-$$"
     ip -n "$ns" link set "e$i-$$" up
     ip -n "$ns" route add default via 10.0.0.254
+    issue_test_node "$CERT_DIR" "node$i" "10.100.0.$i" || exit 1
     start_node "$i"
 done
 
@@ -84,8 +86,7 @@ wait_for_mesh() {
     for _ in $(seq 1 "$WAIT_MESH"); do
         ok=1
         for i in $(seq 1 "$N"); do
-            count=$(timeout 5 "$CRYOC" -c "$OUT/node$i.ctl" full-mesh-peers 2>/dev/null | grep -c 'connected')
-            if [ "$count" -lt $((N - 1)) ]; then
+            if [[ $(uapi "node$i" connected) != "$((N - 1))" ]]; then
                 ok=0
                 break
             fi
@@ -107,10 +108,12 @@ fi
 log "full mesh converged: $(($N * (N - 1))) directed peers Connected"
 
 # Exercise the data path on node 1 <-> node 2 using their mutual TUN devices.
-ip -n "fm1-$$" addr add "$TA/24" dev "${PREFIXES[0]}2"
-ip -n "fm1-$$" link set "${PREFIXES[0]}2" up mtu 1280
-ip -n "fm2-$$" addr add "$TB/24" dev "${PREFIXES[1]}1"
-ip -n "fm2-$$" link set "${PREFIXES[1]}1" up mtu 1280
+IFACE_12=$(cert_field "$CERT_DIR/node2.crt" interface_name)
+IFACE_21=$(cert_field "$CERT_DIR/node1.crt" interface_name)
+ip -n "fm1-$$" addr add "$TA/24" dev "$IFACE_12"
+ip -n "fm1-$$" link set "$IFACE_12" up mtu 1280
+ip -n "fm2-$$" addr add "$TB/24" dev "$IFACE_21"
+ip -n "fm2-$$" link set "$IFACE_21" up mtu 1280
 ok=0
 for _ in $(seq 1 30); do
     if ip netns exec "fm1-$$" ping -c1 -W1 -q "$TB" >/dev/null 2>&1; then
@@ -121,6 +124,36 @@ for _ in $(seq 1 30); do
 done
 log "node1 -> node2 data path up=$ok"
 [ "$ok" = 1 ] || { tail -40 "$OUT"/node*.log; exit 1; }
+
+if [ "$REKEY" = 1 ]; then
+    generations() {
+        uapi node1 peer "node$N" key_epoch conn_gen local_path_gen
+    }
+    read -r before connection path <<<"$(generations)"
+    [[ -n $before && -n $connection && $path -gt 0 ]] || { echo "could not read node$N generations"; exit 1; }
+    rotate="$CERT_DIR/rotate"
+    mkdir -p "$rotate"
+    "$CRYOC" cert sign --ca-crt "$CERT_DIR/ca.crt" --ca-key "$CERT_DIR/ca.key" \
+        --name "node$N" --ip "10.100.0.$N" --out-key "$rotate/node$N.key" \
+        --out-crt "$rotate/node$N.crt" || exit 1
+    mv "$rotate/node$N.key" "$CERT_DIR/node$N.key"
+    mv "$rotate/node$N.crt" "$CERT_DIR/node$N.crt"
+    kill -HUP "${PIDS[$N]}"
+    changed=0
+    for _ in $(seq 1 "$WAIT_MESH"); do
+        read -r after new_connection new_path <<<"$(generations)"
+        if [[ -n $after ]]; then
+            [[ $new_connection == "$connection" && $new_path == "$path" ]] \
+                || { echo "certificate reload replaced the connection or path"; exit 1; }
+            if [[ $after -gt $before ]]; then changed=1; break; fi
+        fi
+        sleep 1
+    done
+    [ "$changed" = 1 ] || { echo "fullmesh key epoch did not advance after certificate reload"; exit 1; }
+    ip netns exec "fm1-$$" ping -c 1 -W 3 -q "$TB" >/dev/null \
+        || { echo "data path failed after certificate rekey"; exit 1; }
+    log "certificate rotation advanced node$N fullmesh epoch $before -> $after with data path up"
+fi
 
 log "node1 rss before churn: $(rss_kb "${PIDS[1]}") kB"
 for round in $(seq 1 "$CHURN"); do

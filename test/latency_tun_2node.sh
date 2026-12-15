@@ -20,6 +20,8 @@ TB=10.100.0.2
 [ "$(id -u)" = 0 ] || { echo "must run as root" >&2; exit 1; }
 [ -x "$BIN" ] || { echo "missing $BIN" >&2; exit 1; }
 mkdir -p "$OUT"
+source "$ROOT/test/cert-netns-lib.sh"
+init_test_pair
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 cryonet_iface() { # ns
@@ -55,13 +57,13 @@ if [ "$DELAY" != 0 ] && [ "$DELAY" != 0ms ]; then
 fi
 
 RUST_LOG=warn ip netns exec "$NS1" "$BIN" \
-    --interface-prefix cn --listen 0.0.0.0:2333 --ctl-path "$OUT/a.ctl" \
+    "${NODE1_ARGS[@]}" --listen 0.0.0.0:2333 --ctl-path "$OUT/a.ctl" \
     >"$OUT/node1.log" 2>&1 &
 RUST_LOG=warn ip netns exec "$NS2" "$BIN" \
-    --interface-prefix cn --servers "ws://$A:2333" \
+    "${NODE2_ARGS[@]}" --servers "node1@ws://$A:2333" \
     --listen 0.0.0.0:2333 --ctl-path "$OUT/b.ctl" >"$OUT/node2.log" 2>&1 &
 
-IF1= IF2=
+IF1="" IF2=""
 for _ in $(seq 1 120); do
     IF1=$(cryonet_iface "$NS1")
     IF2=$(cryonet_iface "$NS2")
@@ -94,6 +96,6 @@ if [ "$ok" != 1 ]; then
     exit 1
 fi
 
-ip netns exec "$NS1" ping -c "$COUNT" -i 0.2 -q "$TB" >"$OUT/ping.txt" 2>&1
+ip netns exec "$NS1" ping -c "$COUNT" -i 0.2 -q "$TB" >"$OUT/ping.txt" 2>&1 || exit 1
 grep -E 'rtt|packet loss' "$OUT/ping.txt" | tee "$OUT/summary.txt"
 log "out=$OUT"
