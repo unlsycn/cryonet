@@ -1,805 +1,749 @@
 use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv6Addr},
-    sync::{Arc, Weak},
-    time::{Duration, Instant},
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{Arc, RwLock},
+    time::Instant,
 };
 
-use anyhow::{Result, bail};
-use bytes::Bytes;
+use anyhow::{Context, Result, bail};
+use bytes::{Buf, Bytes};
+use cryonet_cert::{
+    CAP_RELAY, Certificate, IpNet, derive_interface_name, validate_interface_prefix,
+};
 use tokio::{
-    select,
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
 };
 use tracing::{debug, error, warn};
 use tun_rs::{AsyncDevice, DeviceBuilder};
 #[cfg(target_os = "linux")]
 use tun_rs::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
 
-use crate::{
-    errors::CryonetError,
-    fullmesh::{
-        control::{self, ControlFrame, MtuProber, MtuSnapshot, MtuView},
-        icmp,
-        path::{PathReceiver, PathSender},
-    },
-    mesh::packet::NodeId,
-    utils::{delayed_interval, enable_mpls_input, jitter},
+use super::{
+    control::{Frame, MtuProber, MtuView, Quality, QualityView},
+    path::{Drain, Handoff, InnerFrame, PathSender},
 };
+use crate::{config::Timing, mesh::packet::NodeId};
 
-// IFNAMSIZ (16) minus the terminating NUL.
-const MAX_INTERFACE_NAME_LEN: usize = 15;
-const TUN_PI_LEN: u16 = 4;
-// 64 bits of node ID take at most 13 base32 digits.
-const ENCODED_NODE_ID_LEN: usize = 13;
-// Crockford's base32 alphabet, lowercase: no i, l, o or u to avoid ambiguity.
-const NODE_ID_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+#[derive(Clone)]
+struct Settings {
+    networks: Arc<[IpNet]>,
+    timing: Timing,
+    floor: u16,
+    mtu: Option<u16>,
+}
+
+impl Settings {
+    fn ceiling(&self, sender: &PathSender) -> u16 {
+        let ceiling = sender.tun_mtu();
+        self.mtu.map_or(ceiling, |cap| cap.min(ceiling))
+    }
+
+    fn prober(&self, sender: &PathSender, enabled: bool, now: Instant) -> MtuProber {
+        MtuProber::new(self.timing, enabled, self.floor, self.ceiling(sender), now)
+    }
+}
 
 pub(crate) struct TunManager {
-    interface_prefix: String,
-    enable_packet_information: bool,
-    enable_mpls: bool,
-    mpls_headroom: u16,
-    pmtu_floor: u16,
-    ipv6: Option<Ipv6Addr>,
-    ipv6_subnet: u8,
-    keepalive_interval: Duration,
-    batch: bool,
-    mtu: Option<u16>,
-
-    devices: HashMap<NodeId, Weak<AsyncDevice>>,
-    tasks: HashMap<NodeId, watch::Sender<bool>>,
-    mtus: HashMap<NodeId, Arc<MtuSnapshot>>,
+    prefix: String,
+    link_local: Ipv6Addr,
+    settings: Settings,
+    names: HashMap<String, NodeId>,
+    managed: Arc<RwLock<HashSet<u32>>>,
+    interfaces: HashMap<NodeId, Interface>,
 }
 
-/// Encodes a node ID as Crockford base32, most significant digit first and
-/// without padding, so that it is stable and injective over the whole u64.
-fn encode_node_id(mut node_id: NodeId) -> String {
-    let mut buf = [0u8; ENCODED_NODE_ID_LEN];
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = NODE_ID_ALPHABET[(node_id & 0x1f) as usize];
-        node_id >>= 5;
-        if node_id == 0 {
-            break;
+#[derive(Clone, Copy)]
+struct Status {
+    quality: QualityView,
+    mtu: MtuView,
+    kernel_mtu: u16,
+}
+
+struct Interface {
+    device: Arc<AsyncDevice>,
+    carrier: bool,
+    commands: mpsc::UnboundedSender<Command>,
+    status: watch::Receiver<Status>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Interface {
+    fn set_carrier(&mut self, up: bool) -> Result<()> {
+        if self.carrier == up {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let value = libc::c_uint::from(up);
+            // SAFETY: Linux TUNSETCARRIER copies one unsigned int from this
+            // pointer. Both it and the open device live through the ioctl.
+            if unsafe { libc::ioctl(self.device.as_raw_fd(), libc::TUNSETCARRIER, &value) } < 0 {
+                return Err(std::io::Error::last_os_error()).context("TUNSETCARRIER");
+            }
+        }
+        self.carrier = up;
+        Ok(())
+    }
+
+    async fn stop(&mut self) {
+        if let Some(task) = self.task.take() {
+            let _ = self.commands.send(Command::Stop);
+            let _ = task.await;
         }
     }
-    std::str::from_utf8(&buf[pos..])
-        .expect("the base32 alphabet is ASCII")
-        .to_owned()
 }
 
-fn interface_name(prefix: &str, node_id: NodeId) -> String {
-    format!("{prefix}{}", encode_node_id(node_id))
+impl Drop for Interface {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
 }
 
-fn validate_interface_prefix(prefix: &str) -> Result<()> {
-    if prefix.is_empty() {
-        bail!("interface prefix must not be empty");
-    }
-    if !prefix
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        bail!(
-            "interface prefix {prefix:?} contains characters that are not allowed in interface names"
-        );
-    }
-    if prefix.starts_with('-') {
-        bail!("interface prefix must not start with '-'");
-    }
-    let max_prefix_len = MAX_INTERFACE_NAME_LEN - ENCODED_NODE_ID_LEN;
-    if prefix.len() > max_prefix_len {
-        bail!(
-            "interface prefix {prefix:?} is too long: at most {max_prefix_len} bytes fit together with a {ENCODED_NODE_ID_LEN}-digit node ID in the {MAX_INTERFACE_NAME_LEN}-byte interface name limit"
-        );
-    }
-    Ok(())
+fn link_local(id: NodeId) -> Ipv6Addr {
+    Ipv6Addr::from((0xfe80_u128 << 112) | u128::from(id))
 }
 
 impl TunManager {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         interface_prefix: String,
-        enable_packet_information: bool,
-        enable_mpls: bool,
-        mpls_headroom: u16,
+        local_cert: &Certificate,
+        networks: Arc<[IpNet]>,
+        timing: Timing,
         pmtu_floor: u16,
-        ipv6: Option<Ipv6Addr>,
-        ipv6_subnet: u8,
         mtu: Option<u16>,
-    ) -> Result<TunManager> {
-        Self::new_with_parameters(
-            interface_prefix,
-            enable_packet_information,
-            enable_mpls,
-            mpls_headroom,
-            pmtu_floor,
-            ipv6,
-            ipv6_subnet,
-            Duration::from_secs(3),
-            mtu,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_with_parameters(
-        interface_prefix: String,
-        enable_packet_information: bool,
-        enable_mpls: bool,
-        mpls_headroom: u16,
-        pmtu_floor: u16,
-        ipv6: Option<Ipv6Addr>,
-        ipv6_subnet: u8,
-        keepalive_interval: Duration,
-        mtu: Option<u16>,
-    ) -> Result<TunManager> {
+    ) -> Result<Self> {
         validate_interface_prefix(&interface_prefix)?;
-        Ok(TunManager {
-            interface_prefix,
-            enable_packet_information,
-            enable_mpls,
-            mpls_headroom,
-            pmtu_floor,
-            ipv6,
-            ipv6_subnet,
-            keepalive_interval,
-            mtu,
-            batch: cfg!(target_os = "linux") && !enable_packet_information,
-            devices: HashMap::new(),
-            tasks: HashMap::new(),
-            mtus: HashMap::new(),
+        Ok(Self {
+            prefix: interface_prefix,
+            link_local: link_local(local_cert.node_id()),
+            settings: Settings {
+                networks,
+                timing,
+                floor: pmtu_floor,
+                mtu,
+            },
+            names: HashMap::new(),
+            managed: Default::default(),
+            interfaces: HashMap::new(),
         })
     }
 
-    fn create_device(&mut self, node_id: NodeId, mtu: u16) -> Result<Arc<AsyncDevice>> {
-        self.devices.retain(|_, device| device.strong_count() > 0);
-        if let Some(device) = self.devices.get(&node_id).and_then(Weak::upgrade) {
-            if device.mtu()? != mtu {
-                device.set_mtu(mtu)?;
-            }
-            return Ok(device);
-        }
-        let name = interface_name(&self.interface_prefix, node_id);
-        let mut batch = self.batch;
-        let device = loop {
-            let mut builder = DeviceBuilder::new()
-                .mtu(mtu)
-                .name(name.clone())
-                .enable(true);
-            #[cfg(target_os = "linux")]
-            if batch {
-                builder = builder.offload(true);
-            }
-            if self.enable_packet_information {
-                builder = builder.packet_information(true);
-            }
-            if let Some(ipv6) = self.ipv6 {
-                builder = builder.ipv6(ipv6, self.ipv6_subnet);
-            }
-            match builder.build_async() {
-                Ok(device) => {
-                    self.batch = batch;
-                    break Arc::new(device);
-                }
-                Err(err) if batch => {
-                    #[cfg(target_os = "linux")]
-                    {
-                        warn!("TUN offload is unavailable, falling back to single packets: {err}");
-                        self.batch = false;
-                        batch = false;
-                        continue;
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    return Err(err.into());
-                }
-                Err(err) => return Err(err.into()),
-            }
-        };
-        if self.enable_mpls {
-            enable_mpls_input(&device.name()?)?;
-        }
-        self.devices.insert(node_id, Arc::downgrade(&device));
-        Ok(device)
-    }
-}
-
-impl TunManager {
-    pub(crate) async fn connected(
+    fn create_device(
         &mut self,
-        node_id: NodeId,
-        sender: PathSender,
-        receiver: PathReceiver,
-        pmtu: bool,
-    ) -> Result<()> {
-        if let Some(stop) = self.tasks.remove(&node_id) {
-            let _ = stop.send(true);
-        }
-        let mut mtu = self.mtu.unwrap_or_else(|| sender.tun_mtu());
-        if self.mtu.is_none() && self.enable_packet_information {
-            mtu = mtu.saturating_sub(TUN_PI_LEN);
-        }
-        let dev_send = self.create_device(node_id, mtu)?;
-        let dev_recv = dev_send.clone();
-        let device_mtu = dev_send.mtu()?;
-        let pi = if self.enable_packet_information {
-            TUN_PI_LEN
-        } else {
-            0
-        };
-
-        self.mtus.remove(&node_id);
-        let snapshot = if pmtu {
-            let snapshot = Arc::new(MtuSnapshot::new(pi, self.mpls_headroom, self.enable_mpls));
-            self.mtus.insert(node_id, snapshot.clone());
-            Some(snapshot)
-        } else {
-            None
-        };
-        let (control_tx, control_rx) = if pmtu {
-            let (tx, rx) = mpsc::channel(16);
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let prober = snapshot.as_ref().map(|snapshot| {
-            let ceiling = device_mtu.saturating_add(pi);
-            let headroom = if self.enable_mpls {
-                self.mpls_headroom
-            } else {
-                0
+        node: NodeId,
+        peer_name: &str,
+        mtu: u16,
+    ) -> Result<Arc<AsyncDevice>> {
+        let name = derive_interface_name(&self.prefix, peer_name)?;
+        let build = |offload: bool| -> Result<AsyncDevice> {
+            #[cfg(unix)]
+            let exists = {
+                let c_name = std::ffi::CString::new(name.as_str())?;
+                // SAFETY: c_name is a live, nul-terminated interface name.
+                unsafe { libc::if_nametoindex(c_name.as_ptr()) != 0 }
             };
-            let floor = self.pmtu_floor.saturating_add(pi).saturating_add(headroom);
-            MtuProber::new(floor, ceiling, snapshot.clone(), Instant::now())
-        });
-
-        let stop_tx = watch::channel(false).0;
-        if self.batch {
+            #[cfg(not(unix))]
+            let exists = false;
+            if exists || self.names.contains_key(&name) {
+                error!("TUN interface {name} already exists, refusing peer {node:016x}");
+                bail!("TUN interface name collision for {name}");
+            }
+            let builder = DeviceBuilder::new()
+                .name(name.clone())
+                .mtu(mtu)
+                .enable(false);
             #[cfg(target_os = "linux")]
-            {
-                tokio::spawn(send_loop_batch(
-                    node_id,
-                    self.keepalive_interval,
-                    sender,
-                    dev_send,
-                    snapshot.clone(),
-                    control_rx,
-                    prober,
-                    stop_tx.subscribe(),
-                ));
-                tokio::spawn(recv_loop_batch(
-                    node_id,
-                    receiver,
-                    dev_recv,
-                    control_tx,
-                    stop_tx.subscribe(),
-                ));
+            let builder = builder.offload(offload);
+            Ok(builder.build_async()?)
+        };
+        #[cfg(target_os = "linux")]
+        let device = build(true).or_else(|err| {
+            if !err.is::<std::io::Error>() {
+                return Err(err);
             }
+            warn!("Cannot create {name} with offload, retrying without it: {err}");
+            build(false)
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        let device = build(false)?;
+        // Disable kernel-generated link-local addresses before IFF_UP so
+        // Babel can only select the source authenticated by the remote peer.
+        #[cfg(target_os = "linux")]
+        std::fs::write(
+            format!("/proc/sys/net/ipv6/conf/{name}/addr_gen_mode"),
+            "1\n",
+        )
+        .with_context(|| format!("disabling IPv6 address generation on {name}"))?;
+        device.add_address_v6(self.link_local, 64)?;
+        device.enabled(true)?;
+        self.managed.write().unwrap().insert(device.if_index()?);
+        self.names.insert(name, node);
+        Ok(Arc::new(device))
+    }
+
+    pub(super) async fn connected(
+        &mut self,
+        node: NodeId,
+        handoff: Handoff,
+        pmtu: bool,
+        peer_cert: &Certificate,
+    ) -> Result<()> {
+        // Complete all fallible setup before relinquishing an existing route.
+        // A retained TUN always has exactly one reader, including during handoff.
+        let ceiling = self.settings.ceiling(&handoff.sender);
+        let (device, previous, kernel_mtu) = if let Some(interface) = self.interfaces.get_mut(&node)
+        {
+            interface.set_carrier(true)?;
+            if interface.task.is_some() {
+                let (done, installed) = oneshot::channel();
+                interface
+                    .commands
+                    .send(Command::Switch {
+                        handoff,
+                        pmtu,
+                        done,
+                    })
+                    .map_err(|_| crate::errors::CryonetError::ChannelClosed)?;
+                return installed.await.context("switching TUN path");
+            }
+            let status = *interface.status.borrow();
+            (interface.device.clone(), status.quality, status.kernel_mtu)
         } else {
-            tokio::spawn(send_loop(
-                node_id,
-                self.keepalive_interval,
-                sender,
-                dev_send,
-                self.enable_packet_information,
-                snapshot,
-                control_rx,
-                prober,
-                stop_tx.subscribe(),
-            ));
-            tokio::spawn(recv_loop(
-                node_id,
-                receiver,
-                dev_recv,
-                self.enable_packet_information,
-                control_tx,
-                stop_tx.subscribe(),
-            ));
-        }
-        self.tasks.insert(node_id, stop_tx);
+            (
+                self.create_device(node, peer_cert.name(), ceiling)?,
+                QualityView::default(),
+                ceiling,
+            )
+        };
+        let view = next_path(previous);
+        let now = Instant::now();
+        let mtu = self.settings.prober(&handoff.sender, pmtu, now);
+        let (status_tx, status) = watch::channel(Status {
+            quality: view,
+            mtu: mtu.view(),
+            kernel_mtu,
+        });
+        let (commands, requests) = mpsc::unbounded_channel();
+        let mut path = ActivePath {
+            node,
+            path: handoff,
+            settings: self.settings.clone(),
+            io: TunIo::new(device.clone()),
+            quality: Quality::new(self.settings.timing, view, now),
+            mtu,
+            pmtu,
+            status: status_tx,
+        };
+        path.publish();
+        let task = tokio::spawn(path.run(requests));
+        self.interfaces.insert(
+            node,
+            Interface {
+                device,
+                carrier: true,
+                commands,
+                status,
+                task: Some(task),
+            },
+        );
         Ok(())
     }
 
-    pub(crate) async fn disconnected(&mut self, node_id: NodeId) -> Result<()> {
-        if let Some(stop_tx) = self.tasks.remove(&node_id) {
-            let _ = stop_tx.send(true);
+    pub(crate) async fn clear_drains(&self) {
+        let pending = self.interfaces.values().map(|interface| {
+            let (done, cleared) = oneshot::channel();
+            let _ = interface.commands.send(Command::ClearDrain(done));
+            cleared
+        });
+        futures::future::join_all(pending).await;
+    }
+
+    pub(crate) async fn disconnected(&mut self, node: NodeId) -> Result<()> {
+        if let Some(interface) = self.interfaces.get_mut(&node) {
+            interface.stop().await;
+            interface.set_carrier(false)?;
         }
-        self.mtus.remove(&node_id);
         Ok(())
     }
 
-    pub(crate) async fn ips(&self) -> Result<Vec<IpAddr>> {
-        let mut result = Vec::new();
-        for device in self.devices.values() {
-            let Some(device) = device.upgrade() else {
-                continue;
+    pub(crate) fn set_carrier(&mut self, node: NodeId, up: bool) -> Result<()> {
+        if let Some(interface) = self.interfaces.get_mut(&node) {
+            interface.set_carrier(up)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn echo(&self, node: NodeId) {
+        if let Some(interface) = self.interfaces.get(&node) {
+            let _ = interface.commands.send(Command::Echo);
+        }
+    }
+
+    pub(crate) fn managed_indices(&self) -> Arc<RwLock<HashSet<u32>>> {
+        self.managed.clone()
+    }
+
+    pub(crate) fn interface(&self, node: NodeId) -> Option<String> {
+        self.interfaces.get(&node)?.device.name().ok()
+    }
+
+    pub(crate) fn mtu_view(&self, node: NodeId) -> Option<MtuView> {
+        let interface = self.interfaces.get(&node)?;
+        interface.task.as_ref()?;
+        Some(interface.status.borrow().mtu)
+    }
+
+    pub(crate) fn quality_view(&self, node: NodeId) -> Option<QualityView> {
+        let interface = self.interfaces.get(&node)?;
+        let view = interface.status.borrow().quality;
+        Some(if interface.task.is_some() {
+            view
+        } else {
+            QualityView {
+                roamed_count: view.roamed_count,
+                spoofed_packets_dropped: view.spoofed_packets_dropped,
+                ..QualityView::default()
+            }
+        })
+    }
+}
+
+fn allows_source(packet: &[u8], peer: NodeId, cert: &Certificate, networks: &[IpNet]) -> bool {
+    let authorized = |src: IpAddr| {
+        networks.iter().any(|net| net.contains(&src))
+            && (cert.capabilities() & CAP_RELAY != 0 || cert.allows(src))
+    };
+    match packet.first().map(|v| v >> 4) {
+        Some(4) if (20..=packet.len()).contains(&(usize::from(packet[0] & 15) * 4)) => {
+            let mut addresses = &packet[12..20];
+            let src = Ipv4Addr::from(addresses.get_u32());
+            let dst = Ipv4Addr::from(addresses.get_u32());
+            let unicast = |ip: Ipv4Addr| {
+                (1..224).contains(&ip.octets()[0]) && !ip.is_loopback() && !ip.is_link_local()
             };
-            let addresses = device.addresses()?;
-            result.extend(addresses);
+            unicast(src) && unicast(dst) && authorized(src.into())
         }
-        Ok(result)
-    }
-
-    pub(crate) fn interface(&self, node_id: NodeId) -> Option<String> {
-        self.devices
-            .get(&node_id)
-            .and_then(|device| device.upgrade())
-            .and_then(|device| device.name().ok())
-    }
-
-    pub(crate) fn mtu_view(&self, node_id: NodeId) -> Option<MtuView> {
-        self.mtus.get(&node_id).map(|snapshot| snapshot.view())
+        Some(6) if packet.len() >= 40 => {
+            let mut addresses = &packet[8..40];
+            let src = Ipv6Addr::from(addresses.get_u128());
+            let dst = Ipv6Addr::from(addresses.get_u128());
+            if src.is_unicast_link_local() {
+                return src == link_local(peer)
+                    && (dst.is_unicast_link_local() || dst.segments()[0] == 0xff02);
+            }
+            let unicast = |ip: Ipv6Addr| {
+                !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_unicast_link_local()
+                    && ip.to_ipv4_mapped().is_none()
+            };
+            unicast(src) && unicast(dst) && authorized(src.into())
+        }
+        _ => false,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_loop(
-    node_id: NodeId,
-    keepalive_interval: Duration,
-    mut sender: PathSender,
-    device: Arc<AsyncDevice>,
-    packet_information: bool,
-    snapshot: Option<Arc<MtuSnapshot>>,
-    mut control_rx: Option<mpsc::Receiver<ControlFrame>>,
-    mut prober: Option<MtuProber>,
-    mut stop: watch::Receiver<bool>,
-) {
-    let mtu = device.mtu().unwrap_or(1500) as usize;
-    let pi = if packet_information {
-        TUN_PI_LEN as usize
-    } else {
-        0
-    };
-    let mut buf = vec![0u8; mtu + pi];
-    let mut keepalive_ticker = delayed_interval(jitter(keepalive_interval, 0.1));
-    let keepalive = control::keepalive();
-    let has_control = control_rx.is_some();
-    let has_prober = prober.is_some();
-    let mtu_deadline = prober.as_ref().map_or_else(
-        || tokio::time::Instant::now() + Duration::from_secs(3600),
-        |prober| tokio::time::Instant::from_std(prober.next_wakeup()),
-    );
-    let mtu_sleep = tokio::time::sleep_until(mtu_deadline);
-    tokio::pin!(mtu_sleep);
-    let mut last_icmp = None;
-    let mut last_send_error = None;
-    loop {
-        select! {
-            _ = stop.changed() => break,
-            _ = keepalive_ticker.tick() => {
-                if let Err(err) = sender.send(keepalive.clone()).await {
-                    error!("Failed to send keepalive to node {node_id:X}: {err}");
-                }
-            }
-            _ = &mut mtu_sleep, if has_prober => {
-                if let Some(prober) = prober.as_mut() {
-                    drive_prober(node_id, &mut sender, prober).await;
-                    mtu_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
-                }
-            }
-            frame = next_control(&mut control_rx), if has_control => {
-                match frame {
-                    Some(ControlFrame::Probe { token, size }) => {
-                        if let Err(err) = sender.send(control::encode_ack(token, size)).await {
-                            debug!("Failed to send MTU ack to node {node_id:X}: {err}");
-                        }
+fn next_path(previous: QualityView) -> QualityView {
+    QualityView {
+        local_path_gen: previous.local_path_gen + 1,
+        roamed_count: previous.roamed_count,
+        spoofed_packets_dropped: previous.spoofed_packets_dropped,
+        ..QualityView::default()
+    }
+}
+
+enum Command {
+    Switch {
+        handoff: Handoff,
+        pmtu: bool,
+        done: oneshot::Sender<()>,
+    },
+    ClearDrain(oneshot::Sender<()>),
+    Echo,
+    Stop,
+}
+
+struct ActivePath {
+    node: NodeId,
+    settings: Settings,
+    io: TunIo,
+    path: Handoff,
+    quality: Quality,
+    mtu: MtuProber,
+    pmtu: bool,
+    status: watch::Sender<Status>,
+}
+
+impl ActivePath {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+        let mut drain = None;
+        self.start().await;
+        loop {
+            let wakeup = self.next_wakeup();
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(Command::Switch { handoff, pmtu, done }) => {
+                        Drain::close(&mut drain).await;
+                        let old = std::mem::replace(&mut self.path, handoff);
+                        drain = Some(old.retire(self.settings.timing));
+                        let now = Instant::now();
+                        self.quality = Quality::new(self.settings.timing, next_path(self.quality.view), now);
+                        self.pmtu = pmtu;
+                        self.reset_mtu(now);
+                        self.start().await;
+                        let _ = done.send(());
                     }
-                    Some(ControlFrame::Ack { token, size }) => {
-                        if let Some(prober) = prober.as_mut() {
-                            prober.on_ack(token, size, Instant::now());
-                            drive_prober(node_id, &mut sender, prober).await;
-                            mtu_sleep
-                                .as_mut()
-                                .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
-                        }
+                    Some(Command::ClearDrain(done)) => {
+                        Drain::close(&mut drain).await;
+                        let _ = done.send(());
                     }
-                    Some(ControlFrame::Keepalive) | Some(ControlFrame::Unknown) => {}
-                    None => break,
-                }
-            }
-            res = device.recv(&mut buf) => {
-                let size = match res {
-                    Ok(s) => s,
+                    Some(Command::Echo) => {
+                        let frame = self.quality.echo(Instant::now());
+                        self.send_control(frame).await;
+                        self.publish();
+                    }
+                    Some(Command::Stop) | None => break,
+                },
+                // Select only on dequeue. Once a batch is ours, an asynchronous
+                // route update must finish even if a switch arrives meanwhile.
+                result = self.path.receiver.route.recv_batch_with_source() => match result {
+                    Ok(packets) => {
+                        let frames = self.path.receiver.authenticate(packets).await;
+                        self.inbound(frames).await;
+                    }
                     Err(err) => {
-                        error!("Failed to read from TUN device for node {node_id:X}: {err}");
-                        continue;
+                        debug!("Route for {:016x} closed: {err}", self.node);
+                        break;
                     }
-                };
-                let bytes = Bytes::copy_from_slice(&buf[..size]);
-                if let Some(snapshot) = &snapshot
-                    && let Some((cap_data, cap_l3, is_mpls)) = snapshot.cap_for(&bytes)
-                    && bytes.len() > cap_data
-                {
-                    if is_mpls {
-                        debug!("Dropping oversized MPLS packet for node {node_id:X}");
-                    } else {
-                        maybe_icmp(
-                            &device,
-                            &bytes,
-                            cap_l3,
-                            packet_information,
-                            false,
-                            &mut last_icmp,
-                        )
-                        .await;
-                    }
-                    continue;
-                }
-                if let Some(prober) = prober.as_mut()
-                    && prober.on_data(Instant::now())
-                {
-                    mtu_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
-                }
-                let len = bytes.len() as u16;
-                if let Err(err) = sender.send(bytes).await {
-                    report_send_error(&mut last_send_error, node_id, false, &err);
-                    if is_message_too_long(&err)
-                        && let Some(prober) = prober.as_mut()
-                    {
-                        prober.on_send_error(Instant::now(), len);
-                        mtu_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
-                    }
-                }
+                },
+                result = Drain::receive(drain.as_ref()) => match result {
+                    Some((packets, cert)) => self.inject(packets, &cert).await,
+                    None => Drain::close(&mut drain).await,
+                },
+                _ = tokio::time::sleep_until(wakeup.into()) => self.tick().await,
+                result = self.io.read() => match result {
+                    Ok(packets) => self.outbound(packets).await,
+                    Err(err) => warn!("TUN read for {:016x} failed: {err}", self.node),
+                },
             }
         }
+        Drain::close(&mut drain).await;
+        self.path.receiver.route.close().await;
+    }
+
+    async fn start(&mut self) {
+        // Echo must be the first datagram on a newly committed path.
+        let now = Instant::now();
+        if let Some(echo) = self.quality.poll(now, None) {
+            self.send_control(echo).await;
+        }
+        let first = std::mem::take(&mut self.path.first_batch);
+        self.inbound(first).await;
+        self.tick().await;
+    }
+
+    async fn inbound(&mut self, frames: Vec<InnerFrame>) {
+        let roamed = self.path.receiver.take_roamed();
+        if roamed != 0 {
+            let now = Instant::now();
+            self.quality.roam(roamed, now);
+            self.reset_mtu(now);
+        }
+        let mut packets = Vec::with_capacity(frames.len());
+        for frame in frames {
+            match frame {
+                InnerFrame::InBandControl(bytes, order) => {
+                    if let Some(frame) = Frame::parse(&bytes) {
+                        self.receive_control(frame, order).await;
+                    }
+                }
+                InnerFrame::TunIpPacket(packet) => packets.push(packet),
+            }
+        }
+        if !packets.is_empty() {
+            // An in-place rekey can change the peer certificate mid-batch.
+            let cert = self.path.receiver.peer_cert();
+            self.inject(packets, &cert).await;
+        }
+    }
+
+    async fn inject(&mut self, mut packets: Vec<Bytes>, cert: &Certificate) {
+        let count = packets.len();
+        packets.retain(|packet| allows_source(packet, self.node, cert, &self.settings.networks));
+        if count > packets.len() {
+            self.quality.view.spoofed_packets_dropped += (count - packets.len()) as u64;
+            self.publish();
+        }
+        if !packets.is_empty() {
+            self.io.write(packets).await;
+        }
+    }
+
+    fn next_wakeup(&self) -> Instant {
+        let quality = self.quality.next_wakeup(self.mtu.view().pmtu.is_some());
+        self.mtu
+            .next_wakeup()
+            .map_or(quality, |mtu| mtu.min(quality))
+    }
+
+    fn reset_mtu(&mut self, now: Instant) {
+        self.mtu = self.settings.prober(&self.path.sender, self.pmtu, now);
+        self.publish();
+    }
+
+    fn publish(&mut self) {
+        if let Some(size) = self.quality.take_recheck() {
+            self.mtu.start_recheck(size, Instant::now());
+        }
+        let mut kernel_mtu = self.status.borrow().kernel_mtu;
+        let target = self.mtu.target_mtu(kernel_mtu);
+        if target != kernel_mtu {
+            match self.io.device.set_mtu(target) {
+                Ok(()) => kernel_mtu = target,
+                Err(err) => warn!(
+                    "Failed to set TUN MTU for {:016x} to {target}: {err}",
+                    self.node
+                ),
+            }
+        }
+        self.status.send_replace(Status {
+            quality: self.quality.view,
+            mtu: self.mtu.view(),
+            kernel_mtu,
+        });
+    }
+
+    async fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(frame) = self.mtu.poll(now, self.quality.timeout()) {
+            self.send_control(frame).await;
+        }
+        self.publish();
+        while let Some(frame) = self.quality.poll(Instant::now(), self.mtu.view().pmtu) {
+            self.send_control(frame).await;
+        }
+        self.publish();
+    }
+
+    async fn send_control(&mut self, frame: Frame) {
+        let data = frame.encode();
+        let size = data.len() as u16;
+        if let Err(err) = self.path.sender.send_control(data).await {
+            self.send_error(&err, size);
+        }
+    }
+
+    async fn receive_control(&mut self, frame: Frame, order: (u32, u64)) {
+        let now = Instant::now();
+        let response = match frame {
+            Frame::Probe { token, size } => Some(Frame::Ack { token, size }),
+            Frame::Ack { token, size } => {
+                self.mtu.ack(token, size, now);
+                None
+            }
+            _ => {
+                let previous = self.quality.view.remote_path_gen;
+                let reply = self.quality.receive(frame, order, now);
+                if previous != 0 && previous != self.quality.view.remote_path_gen {
+                    self.reset_mtu(now);
+                }
+                reply
+            }
+        };
+        if let Some(reply) = response {
+            self.send_control(reply).await;
+        }
+        self.publish();
+    }
+
+    async fn outbound(&mut self, mut packets: Vec<Bytes>) {
+        let limit = self.mtu.limit();
+        packets.retain(|packet| packet.len() <= usize::from(limit));
+        if !packets.is_empty()
+            && let Err(err) = self.path.sender.send_batch(&packets).await
+        {
+            let size = packets.iter().map(Bytes::len).max().unwrap() as u16;
+            self.send_error(&err, size);
+        }
+    }
+
+    fn send_error(&mut self, err: &anyhow::Error, size: u16) {
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.raw_os_error() == Some(libc::EMSGSIZE))
+        {
+            self.mtu.too_big(size, Instant::now());
+            self.publish();
+        }
+        debug!("Failed to send to {:016x}: {err}", self.node);
     }
 }
 
-async fn recv_loop(
-    node_id: NodeId,
-    mut receiver: PathReceiver,
+// tun-rs's Linux batch API also supports IFF_NO_PI without IFF_VNET_HDR:
+// recv_multiple reads a single packet and send_multiple skips the reserved
+// header in each buffer. Both modes use exactly the same authenticated path.
+struct TunIo {
     device: Arc<AsyncDevice>,
-    packet_information: bool,
-    control_tx: Option<mpsc::Sender<ControlFrame>>,
-    mut stop: watch::Receiver<bool>,
-) {
-    let mtu = device.mtu().unwrap_or(1500) as usize;
-    let pi = if packet_information {
-        TUN_PI_LEN as usize
-    } else {
-        0
-    };
-    loop {
-        select! {
-            _ = stop.changed() => break,
-            res = receiver.recv() => {
-                let (packet, _) = match res {
-                    Ok(p) => p,
-                    Err(err) => match err.downcast_ref::<CryonetError>() {
-                        Some(CryonetError::ChannelClosed) => break,
-                        _ => {
-                            error!("Failed to receive from node {node_id:X}: {err}");
-                            continue;
-                        }
-                    }
-                };
-                if packet.is_empty() {
-                    warn!("Received empty packet from node {node_id:X}");
-                    continue;
-                }
-                if let Some(frame) = control::parse(&packet) {
-                    match frame {
-                        ControlFrame::Keepalive | ControlFrame::Unknown => {}
-                        ControlFrame::Probe { .. } | ControlFrame::Ack { .. } => {
-                            if let Some(tx) = &control_tx {
-                                let _ = tx.try_send(frame);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if packet.len() > mtu + pi {
-                    warn!("Dropping oversized packet from node {node_id:X}: {} bytes", packet.len());
-                    continue;
-                }
-                if let Err(err) = device.send(&packet).await {
-                    error!("Failed to write to TUN device for node {node_id:X}: {err}");
-                }
-            }
+    original: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    segments: Vec<Vec<u8>>,
+    #[cfg(target_os = "linux")]
+    sizes: Vec<usize>,
+    #[cfg(target_os = "linux")]
+    gro: GROTable,
+}
+
+impl TunIo {
+    fn new(device: Arc<AsyncDevice>) -> Self {
+        Self {
+            device,
+            #[cfg(target_os = "linux")]
+            original: vec![0; VIRTIO_NET_HDR_LEN + usize::from(u16::MAX)],
+            #[cfg(not(target_os = "linux"))]
+            original: vec![0; usize::from(u16::MAX)],
+            #[cfg(target_os = "linux")]
+            segments: vec![vec![0; 2048]; IDEAL_BATCH_SIZE],
+            #[cfg(target_os = "linux")]
+            sizes: vec![0; IDEAL_BATCH_SIZE],
+            #[cfg(target_os = "linux")]
+            gro: GROTable::default(),
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-#[cfg(target_os = "linux")]
-async fn send_loop_batch(
-    node_id: NodeId,
-    keepalive_interval: Duration,
-    mut sender: PathSender,
-    device: Arc<AsyncDevice>,
-    snapshot: Option<Arc<MtuSnapshot>>,
-    mut control_rx: Option<mpsc::Receiver<ControlFrame>>,
-    mut prober: Option<MtuProber>,
-    mut stop: watch::Receiver<bool>,
-) {
-    let mut original = vec![0u8; VIRTIO_NET_HDR_LEN + 65535];
-    let mtu = device.mtu().unwrap_or(1500) as usize;
-    let mut bufs = vec![vec![0u8; mtu.max(2048)]; IDEAL_BATCH_SIZE];
-    let mut sizes = vec![0usize; IDEAL_BATCH_SIZE];
-    let mut keepalive_ticker = delayed_interval(jitter(keepalive_interval, 0.1));
-    let keepalive = control::keepalive();
-    let has_control = control_rx.is_some();
-    let has_prober = prober.is_some();
-    let mtu_deadline = prober.as_ref().map_or_else(
-        || tokio::time::Instant::now() + Duration::from_secs(3600),
-        |prober| tokio::time::Instant::from_std(prober.next_wakeup()),
-    );
-    let mtu_sleep = tokio::time::sleep_until(mtu_deadline);
-    tokio::pin!(mtu_sleep);
-    let mut last_icmp = None;
-    let mut last_send_error = None;
-    loop {
-        select! {
-            _ = stop.changed() => break,
-            _ = keepalive_ticker.tick() => {
-                if let Err(err) = sender.send(keepalive.clone()).await {
-                    error!("Failed to send keepalive to node {node_id:X}: {err}");
-                }
-            }
-            _ = &mut mtu_sleep, if has_prober => {
-                if let Some(prober) = prober.as_mut() {
-                    drive_prober(node_id, &mut sender, prober).await;
-                    mtu_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
-                }
-            }
-            frame = next_control(&mut control_rx), if has_control => {
-                match frame {
-                    Some(ControlFrame::Probe { token, size }) => {
-                        if let Err(err) = sender.send(control::encode_ack(token, size)).await {
-                            debug!("Failed to send MTU ack to node {node_id:X}: {err}");
-                        }
-                    }
-                    Some(ControlFrame::Ack { token, size }) => {
-                        if let Some(prober) = prober.as_mut() {
-                            prober.on_ack(token, size, Instant::now());
-                            drive_prober(node_id, &mut sender, prober).await;
-                            mtu_sleep
-                                .as_mut()
-                                .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
-                        }
-                    }
-                    Some(ControlFrame::Keepalive) | Some(ControlFrame::Unknown) => {}
-                    None => break,
-                }
-            }
-            res = device.recv_multiple(&mut original, &mut bufs, &mut sizes, 0) => {
-                let n = match res {
-                    Ok(n) => n,
-                    Err(err) => {
-                        error!("Failed to read batch from TUN for node {node_id:X}: {err}");
-                        continue;
-                    }
-                };
-                if n == 0 {
-                    continue;
-                }
-                let mut packets = Vec::with_capacity(n);
-                for (index, size) in sizes.iter().take(n).enumerate() {
-                    if *size == 0 {
-                        continue;
-                    }
-                    let packet = Bytes::copy_from_slice(&bufs[index][..*size]);
-                    if let Some(snapshot) = &snapshot
-                        && let Some((cap_data, cap_l3, is_mpls)) = snapshot.cap_for(&packet)
-                        && packet.len() > cap_data
-                    {
-                        if is_mpls {
-                            debug!("Dropping oversized MPLS packet for node {node_id:X}");
-                        } else {
-                            maybe_icmp(&device, &packet, cap_l3, false, true, &mut last_icmp).await;
-                        }
-                        continue;
-                    }
-                    packets.push(packet);
-                }
-                if packets.is_empty() {
-                    continue;
-                }
-                if let Some(prober) = prober.as_mut()
-                    && prober.on_data(Instant::now())
-                {
-                    mtu_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
-                }
-                let len = packets.iter().map(Bytes::len).max().unwrap_or(0) as u16;
-                if let Err(err) = sender.send_batch(&packets).await {
-                    report_send_error(&mut last_send_error, node_id, true, &err);
-                    if is_message_too_long(&err)
-                        && let Some(prober) = prober.as_mut()
-                    {
-                        prober.on_send_error(Instant::now(), len);
-                        mtu_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::from_std(prober.next_wakeup()));
-                    }
-                }
-            }
-        }
+    #[cfg(target_os = "linux")]
+    async fn read(&mut self) -> std::io::Result<Vec<Bytes>> {
+        let n = self
+            .device
+            .recv_multiple(&mut self.original, &mut self.segments, &mut self.sizes, 0)
+            .await?;
+        Ok(self
+            .segments
+            .iter()
+            .zip(&self.sizes)
+            .take(n)
+            .map(|(buf, &size)| Bytes::copy_from_slice(&buf[..size]))
+            .collect())
     }
-}
 
-#[cfg(target_os = "linux")]
-async fn recv_loop_batch(
-    node_id: NodeId,
-    mut receiver: PathReceiver,
-    device: Arc<AsyncDevice>,
-    control_tx: Option<mpsc::Sender<ControlFrame>>,
-    mut stop: watch::Receiver<bool>,
-) {
-    let mut gro = GROTable::default();
-    let mtu = device.mtu().unwrap_or(1500) as usize;
-    loop {
-        select! {
-            _ = stop.changed() => break,
-            res = receiver.recv_batch() => {
-                let packets = match res {
-                    Ok(packets) => packets,
-                    Err(err) => {
-                        if matches!(err.downcast_ref::<CryonetError>(), Some(CryonetError::ChannelClosed)) {
-                            break;
-                        }
-                        error!("Failed to receive batch from node {node_id:X}: {err}");
-                        continue;
-                    }
-                };
-                let mut bufs = Vec::with_capacity(packets.len());
-                for packet in packets {
-                    if let Some(frame) = control::parse(&packet) {
-                        match frame {
-                            ControlFrame::Keepalive | ControlFrame::Unknown => {}
-                            ControlFrame::Probe { .. } | ControlFrame::Ack { .. } => {
-                                if let Some(tx) = &control_tx {
-                                    let _ = tx.try_send(frame);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if packet.is_empty() || packet.len() > mtu {
-                        continue;
-                    }
-                    let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + packet.len()];
-                    buf[VIRTIO_NET_HDR_LEN..].copy_from_slice(&packet);
-                    bufs.push(buf);
-                }
-                if bufs.is_empty() {
-                    continue;
-                }
-                if let Err(err) = device
-                    .send_multiple(&mut gro, &mut bufs, VIRTIO_NET_HDR_LEN)
-                    .await
-                {
-                    error!("Failed to write batch to TUN for node {node_id:X}: {err}");
-                }
-            }
-        }
+    #[cfg(not(target_os = "linux"))]
+    async fn read(&mut self) -> std::io::Result<Vec<Bytes>> {
+        let n = self.device.recv(&mut self.original).await?;
+        Ok(vec![Bytes::copy_from_slice(&self.original[..n])])
     }
-}
 
-async fn drive_prober(node_id: NodeId, sender: &mut PathSender, prober: &mut MtuProber) {
-    let now = Instant::now();
-    if let Some(frame) = prober.poll(now) {
-        let len = frame.len() as u16;
-        if let Err(err) = sender.send(frame).await {
-            debug!("Failed to send MTU probe to node {node_id:X}: {err}");
-            if is_message_too_long(&err) {
-                prober.on_send_error(Instant::now(), len);
-            }
-        }
-    }
-}
-
-async fn next_control(rx: &mut Option<mpsc::Receiver<ControlFrame>>) -> Option<ControlFrame> {
-    match rx {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-fn is_message_too_long(err: &anyhow::Error) -> bool {
-    err.chain()
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .any(|error| error.raw_os_error() == Some(libc::EMSGSIZE))
-}
-
-fn report_send_error(
-    last: &mut Option<Instant>,
-    node_id: NodeId,
-    batch: bool,
-    err: &anyhow::Error,
-) {
-    let now = Instant::now();
-    if last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1)) {
-        if batch {
-            error!("Failed to send batch to node {node_id:X}: {err}");
-        } else {
-            error!("Failed to send to node {node_id:X}: {err}");
-        }
-        *last = Some(now);
-    } else {
-        debug!("Suppressed send error to node {node_id:X}: {err}");
-    }
-}
-
-async fn maybe_icmp(
-    device: &AsyncDevice,
-    packet: &[u8],
-    mtu: u16,
-    pi: bool,
-    batch: bool,
-    last_icmp: &mut Option<Instant>,
-) {
-    let now = Instant::now();
-    if (*last_icmp).is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
-        return;
-    }
-    *last_icmp = Some(now);
-    let Some(packet) = icmp::build_too_big(packet, mtu, pi) else {
-        return;
-    };
-    if let Err(err) = write_tun(device, &packet, batch).await {
-        error!("Failed to send ICMP packet-too-big: {err}");
-    }
-}
-
-async fn write_tun(device: &AsyncDevice, packet: &[u8], batch: bool) -> Result<()> {
-    if batch {
+    async fn write(&mut self, packets: Vec<Bytes>) {
         #[cfg(target_os = "linux")]
         {
-            let mut gro = GROTable::default();
-            let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + packet.len()];
-            buf[VIRTIO_NET_HDR_LEN..].copy_from_slice(packet);
-            let mut bufs = vec![buf];
-            device
-                .send_multiple(&mut gro, &mut bufs, VIRTIO_NET_HDR_LEN)
-                .await?;
-            return Ok(());
+            let mut buffers = packets
+                .into_iter()
+                .map(|packet| {
+                    let mut data = vec![0; VIRTIO_NET_HDR_LEN + packet.len()];
+                    data[VIRTIO_NET_HDR_LEN..].copy_from_slice(&packet);
+                    data
+                })
+                .collect::<Vec<_>>();
+            if let Err(err) = self
+                .device
+                .send_multiple(&mut self.gro, &mut buffers, VIRTIO_NET_HDR_LEN)
+                .await
+            {
+                warn!("TUN write failed: {err}");
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        for packet in packets {
+            if let Err(err) = self.device.send(&packet).await {
+                warn!("TUN write failed: {err}");
+            }
         }
     }
-    device.send(packet).await?;
-    Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn node_ids_encode_to_stable_names() {
-        assert_eq!(encode_node_id(0), "0");
-        assert_eq!(encode_node_id(1), "1");
-        assert_eq!(encode_node_id(9), "9");
-        assert_eq!(encode_node_id(10), "a");
-        assert_eq!(encode_node_id(31), "z");
-        assert_eq!(encode_node_id(32), "10");
-        assert_eq!(encode_node_id(1 << 60), "1000000000000");
-        assert_eq!(encode_node_id(u64::MAX), "fzzzzzzzzzzzz");
+    fn peer(capabilities: u64) -> Certificate {
+        use cryonet_cert::{CaPrivateKey, NodeClaims, NodePrivateKey};
+
+        let key = CaPrivateKey::generate().unwrap();
+        let routes = vec!["10.0.0.0/25".parse().unwrap(), "fd00::/65".parse().unwrap()];
+        let ca =
+            Certificate::new_ca("test".into(), 1, 100, routes.clone(), CAP_RELAY, &key).unwrap();
+        Certificate::sign_node(
+            NodeClaims {
+                name: "peer".into(),
+                not_before: 1,
+                not_after: 100,
+                public_key: NodePrivateKey::generate().unwrap().public_key().to_bytes(),
+                routes,
+                capabilities,
+            },
+            &ca,
+            &key,
+        )
+        .unwrap()
+    }
+
+    fn ipv6(src: &str, dst: &str) -> [u8; 40] {
+        let mut packet = [0; 40];
+        packet[0] = 0x60;
+        packet[8..24].copy_from_slice(&src.parse::<Ipv6Addr>().unwrap().octets());
+        packet[24..40].copy_from_slice(&dst.parse::<Ipv6Addr>().unwrap().octets());
+        packet
     }
 
     #[test]
-    fn the_longest_node_id_still_fits_the_interface_name_limit() {
-        let name = interface_name("cn", u64::MAX);
-        assert_eq!(name, "cnfzzzzzzzzzzzz");
-        assert_eq!(name.len(), MAX_INTERFACE_NAME_LEN);
-        assert_eq!(interface_name("cn", 1), "cn1");
+    fn source_must_match_local_networks_and_non_relay_claims() {
+        let networks = ["10.0.0.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()];
+        let node = peer(0);
+        let relay = peer(CAP_RELAY);
+        let ipv4 = |src: [u8; 4]| {
+            let mut packet = [0; 20];
+            packet[0] = 0x45;
+            packet[12..16].copy_from_slice(&src);
+            packet[16..20].copy_from_slice(&[192, 0, 2, 1]);
+            packet
+        };
+        let check = |inside: &[u8], other: &[u8], outside: &[u8]| {
+            assert!(allows_source(inside, 1, &node, &networks));
+            assert!(!allows_source(inside, 1, &node, &[]));
+            assert!(!allows_source(other, 1, &node, &networks));
+            assert!(allows_source(other, 1, &relay, &networks));
+            assert!(!allows_source(outside, 1, &relay, &networks));
+            assert!(!allows_source(
+                &inside[..inside.len() - 1],
+                1,
+                &relay,
+                &networks
+            ));
+        };
+        check(
+            &ipv4([10, 0, 0, 12]),
+            &ipv4([10, 0, 0, 132]),
+            &ipv4([10, 0, 1, 1]),
+        );
+        let v6 = |src| ipv6(src, "2001:db8::1");
+        check(&v6("fd00::12"), &v6("fd00::8000:0:0:1"), &v6("fd01::1"));
     }
 
     #[test]
-    fn interface_prefixes_are_validated() {
-        assert!(validate_interface_prefix("cn").is_ok());
-        assert!(validate_interface_prefix("c_").is_ok());
-        assert!(validate_interface_prefix("").is_err());
-        assert!(validate_interface_prefix("cnx").is_err());
-        assert!(validate_interface_prefix("c/n").is_err());
-        assert!(validate_interface_prefix("-c").is_err());
+    fn ipv6_babel_is_separate_from_business_unicast_even_for_relays() {
+        let relay = peer(CAP_RELAY);
+        let networks = ["::/0".parse().unwrap()];
+        let accept = |src, dst| allows_source(&ipv6(src, dst), 0x1234, &relay, &networks);
+        assert!(accept("fe80::1234", "ff02::1:6"));
+        assert!(accept("fe80::1234", "febf::1"));
+        assert!(!accept("fe80::1235", "ff02::1:6"));
+        assert!(!accept("fe80::1234", "ff05::1"));
+        for bad in ["fe80::1234", "ff02::1:6", "::", "::1", "::ffff:10.0.0.1"] {
+            assert!(!accept(bad, "fd00::1"));
+            assert!(!accept("fd00::1", bad));
+        }
     }
 }
