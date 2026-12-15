@@ -1,3 +1,5 @@
+mod cert;
+
 use std::{
     collections::HashMap,
     env::var,
@@ -590,6 +592,8 @@ enum Subcommand {
         #[clap(value_parser = maybe_hex::<NodeId>)]
         node_id: NodeId,
     },
+    #[command(subcommand)]
+    Cert(cert::Command),
 }
 
 fn resolve_ctl_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
@@ -616,13 +620,8 @@ fn resolve_ctl_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let ctl_path = resolve_ctl_path(args.ctl_path)?;
-    let dir = tempdir()?;
-    let socket = UnixDatagram::bind(dir.path().join("cryonetc"))?;
-    let names = fetch_names(&socket, &ctl_path, Duration::from_secs(5)).await;
-
-    let time = Instant::now();
     let request = match args.subcommand {
+        Subcommand::Cert(command) => return cert::run(command),
         Subcommand::Links => CryonetUapi::GetLinks,
         Subcommand::Routes => CryonetUapi::GetRoutes,
         Subcommand::IgpRoutes => CryonetUapi::GetIgpRoutes,
@@ -634,6 +633,11 @@ async fn main() -> Result<()> {
         Subcommand::Servers => CryonetUapi::GetServers,
         Subcommand::Ping { node_id } => CryonetUapi::Ping(node_id),
     };
+    let ctl_path = resolve_ctl_path(args.ctl_path)?;
+    let dir = tempdir()?;
+    let socket = UnixDatagram::bind(dir.path().join("cryonetc"))?;
+    let names = fetch_names(&socket, &ctl_path, Duration::from_secs(5)).await;
+    let time = Instant::now();
     let timeout = match request {
         CryonetUapi::Ping(_) => Duration::from_secs(65),
         _ => Duration::from_secs(10),
