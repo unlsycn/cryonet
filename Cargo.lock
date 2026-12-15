@@ -607,6 +607,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cryonet-costd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "cryonet-uapi",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cryonet-uapi"
 version = "0.1.0"
 dependencies = [
