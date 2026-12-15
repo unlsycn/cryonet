@@ -1,35 +1,30 @@
-#![feature(try_blocks)]
 #![allow(clippy::new_ret_no_self)]
-use std::{
-    collections::HashMap,
-    env::var,
-    future::pending,
-    net::{Ipv6Addr, SocketAddr},
-    path::PathBuf,
-    rc::Rc,
-    str::FromStr,
-    sync::Arc,
-};
+use std::{env::var, net::SocketAddr, path::PathBuf, rc::Rc, str::FromStr, sync::Arc};
 
 use crate::{
-    connection::ConnManager,
+    connection::{ConnManager, IdentityFiles, IdentityStore},
     fullmesh::{FullMesh, registry::Registry, tun::TunManager},
     mesh::{Mesh, igp::Igp},
 };
 use anyhow::{Result, bail};
-use cidr::{AnyIpCidr, Ipv6Cidr};
+use cidr::AnyIpCidr;
 use clap::Parser;
+use cryonet_cert::IpNet;
 use cryonet_uapi::DaemonInfo;
-use tokio::{sync::Mutex, task::LocalSet};
-use tracing::warn;
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::{Mutex, watch},
+    task::LocalSet,
+};
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+mod config;
 mod connection;
 mod errors;
 mod fullmesh;
 mod mesh;
 mod metrics;
-mod state;
 mod transport;
 mod uapi;
 mod utils;
@@ -38,110 +33,115 @@ use crate::uapi::Uapi;
 
 #[derive(Debug, Parser)]
 struct Args {
-    #[clap(env = "NODE_NAME", long)]
-    name: Option<String>,
-    #[clap(env = "NODE_ID", long, value_parser = clap_num::maybe_hex::<u64>)]
-    id: Option<u64>,
-    /// Persist the generated node ID across restarts.
-    ///
-    /// The ID is stored in `id` next to the control socket unless
-    /// `--persist-id-file` is set. Cannot be combined with `--id`.
-    #[clap(env, long, conflicts_with = "id")]
-    persist_id: bool,
-    /// File used by `--persist-id`; ignored when `--persist-id` is not set.
-    #[clap(env, long, value_name = "FILE")]
-    persist_id_file: Option<PathBuf>,
-    /// Shared token for mutual authentication of WebSocket links.
-    ///
-    /// Every node in the mesh must use the same token. It is never sent over
-    /// the wire; peers prove knowledge of it with an HMAC challenge-response.
+    #[command(flatten)]
+    timing: config::Timing,
+    /// PEM bundle of trusted root CAs.
+    #[clap(env, long)]
+    ca: PathBuf,
+    /// Local Cryonet node certificate in PEM format.
+    #[clap(env, long)]
+    cert: PathBuf,
+    /// Local Cryonet X25519 private key in PEM format.
+    #[clap(env, long)]
+    key: PathBuf,
+    /// File of revoked certificate fingerprints.
+    #[clap(env, long)]
+    blocklist_file: Option<PathBuf>,
+    /// Noise network domain.
+    #[clap(env, long, default_value = "senesperejo")]
+    network_id: String,
+    /// IPv4 or IPv6 overlay network. Repeat for additional networks.
+    #[clap(env, long, required = true, value_delimiter = ',', value_parser = network_cidr)]
+    network_cidr: Vec<IpNet>,
+    /// Enable incoming WebSocket connections on this address.
     #[clap(env, long, short)]
-    token: Option<String>,
-    #[clap(env, long, short, default_value = "0.0.0.0:2333")]
-    listen: SocketAddr,
+    listen: Option<SocketAddr>,
     #[clap(env, long, short, value_delimiter = ',')]
     servers: Vec<String>,
     #[clap(env, long, value_delimiter = ',')]
     stun_servers: Vec<String>,
+    #[clap(env, long, value_delimiter = ',')]
+    stun_listen: Vec<SocketAddr>,
+    #[clap(env, long, value_delimiter = ',')]
+    underlay_interfaces: Vec<String>,
+    #[clap(env, long, value_delimiter = ',')]
+    exclude_interfaces: Vec<String>,
+    #[clap(env, long)]
+    fwmark: Option<u32>,
+    #[clap(env, long, value_parser = udp_port_range)]
+    udp_port_range: Option<(u16, u16)>,
     #[clap(env, long, short, value_parser = AnyIpCidr::from_str, value_delimiter = ',')]
     candidate_filter_prefixes: Vec<AnyIpCidr>,
-    #[clap(
-        env,
-        long,
-        default_value = "cn",
-        help = "Prefix of per-peer TUN interface names; the node ID is appended in base32, so at most 2 characters fit"
-    )]
+    /// Prefix for per-peer TUN interfaces (1 to 11 lowercase ASCII letters or digits).
+    #[clap(env, long, default_value = "cn")]
     interface_prefix: String,
-    #[clap(env, long, default_value_t = false)]
-    enable_packet_information: bool,
-    #[clap(env, long, default_value_t = false)]
-    enable_mpls: bool,
-    /// MPLS label/PW headroom reserved from the IP-side MTU.
-    #[clap(env, long, default_value_t = 0)]
-    mpls_headroom: u16,
     /// Lower bound and black-hole fallback path MTU (default: IPv6 minimum).
-    #[clap(env, long, default_value_t = 1280, value_parser = clap::value_parser!(u16).range(576..=9000))]
+    #[clap(env, long, default_value_t = 1280, value_parser = clap::value_parser!(u16).range(1280..=9000))]
     pmtu_floor: u16,
-    /// Disable path MTU probing and ICMP too-big generation.
+    /// Disable active path MTU discovery. The configured MTU (subject to the address family
+    /// limit) and ICMP too-big responses remain in effect.
     #[clap(env, long, default_value_t = false)]
     no_pmtu: bool,
     #[clap(env, long)]
-    ipv6_prefix: Option<Ipv6Cidr>,
-    #[clap(env, long, default_value_t = 128, value_parser = clap::value_parser!(u8).range(0..=128))]
-    ipv6_subnet: u8,
-    #[clap(env, long)]
     ctl_path: Option<PathBuf>,
     /// TUN interface MTU. Defaults to the value computed from a 1500-byte underlay.
-    #[clap(env, long, value_parser = clap::value_parser!(u16).range(576..=65535))]
+    #[clap(env, long, value_parser = clap::value_parser!(u16).range(1280..=65535))]
     mtu: Option<u16>,
-    /// Disable encryption for private-network peers (insecure).
-    #[clap(env, long, default_value_t = false)]
-    no_encrypt_local: bool,
     /// Serve Prometheus metrics at this HTTP address.
     #[clap(env, long)]
     metrics_listen: Option<SocketAddr>,
 }
 
-fn default_name() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|name| name.trim().to_owned())
-        .unwrap_or_default()
+fn network_cidr(value: &str) -> Result<IpNet> {
+    let net = value.parse()?;
+    if !cryonet_cert::valid_route(&net) {
+        bail!("expected a canonical unicast network");
+    }
+    Ok(net)
 }
 
-fn ipv6_address(prefix: Ipv6Cidr, id: u64) -> Result<Ipv6Addr> {
-    if prefix.network_length() > 64 {
-        bail!("IPv6 prefix must be at most /64");
+fn udp_port_range(value: &str) -> Result<(u16, u16)> {
+    let Some((min, max)) = value.split_once('-') else {
+        bail!("expected a UDP port range in MIN-MAX format");
+    };
+    let min = min.parse()?;
+    let max = max.parse()?;
+    if min == 0 || min > max {
+        bail!("expected a nonzero UDP port range with MIN <= MAX");
     }
-    let mut octets = prefix.first_address().octets();
-    // Derive the interface identifier from the node ID so the address stays
-    // the same across restarts.
-    octets[8..].copy_from_slice(&id.to_be_bytes());
-    Ok(Ipv6Addr::from(octets))
+    Ok((min, max))
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-    let args = Args::parse();
-    if args.enable_mpls && !args.enable_packet_information {
-        bail!("--enable-mpls requires --enable-packet-information");
+    let logs = tracing_subscriber::fmt().with_env_filter(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    );
+    if var("CRYONET_LOG_FORMAT").as_deref() == Ok("json") {
+        logs.json().init();
+    } else {
+        logs.init();
     }
+    LocalSet::new().run_until(run(Args::parse())).await
+}
+
+async fn run(args: Args) -> Result<()> {
+    let timing = args.timing;
+    timing.validate()?;
+    cryonet_cert::validate_interface_prefix(&args.interface_prefix)?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let networks: Arc<[IpNet]> = args.network_cidr.into();
+    let identities = IdentityStore::load(
+        IdentityFiles {
+            ca: args.ca,
+            cert: args.cert,
+            key: args.key,
+            blocklist: args.blocklist_file,
+        },
+        args.network_id,
+        networks.clone(),
+    )?;
     let pmtu = !args.no_pmtu;
-    if pmtu && args.mtu.is_some_and(|mtu| mtu > 1500) {
-        bail!("--mtu above 1500 is not supported while PMTU is enabled");
-    }
-    if args.mpls_headroom > 0 && args.mtu.is_some_and(|mtu| mtu <= args.mpls_headroom) {
-        bail!("--mtu must be greater than --mpls-headroom");
-    }
-    if args.enable_mpls && pmtu && args.mpls_headroom == 0 {
-        warn!(
-            "--enable-mpls without --mpls-headroom: full-size IP packets may not fit after label imposition"
-        );
-    }
     let ctl_path = match (
         args.ctl_path,
         var("RUNTIME_DIRECTORY"),
@@ -153,134 +153,141 @@ async fn main() -> Result<()> {
         (None, Err(_), Err(_)) => PathBuf::from("cryonet.ctl"),
     };
 
-    LocalSet::new()
-        .run_until(async move {
-            let result: Result<()> = try {
-                let started_at = std::time::Instant::now();
-                let id = state::resolve_node_id(
-                    args.id,
-                    args.persist_id,
-                    args.persist_id_file,
-                    &ctl_path,
-                )?;
-                let name = args
-                    .name
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(default_name);
-                let name: String = name.trim().chars().take(64).collect();
-                let ipv6 = args
-                    .ipv6_prefix
-                    .map(|prefix| ipv6_address(prefix, id))
-                    .transpose()?;
-                let info = DaemonInfo {
-                    id,
-                    name: name.clone(),
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                    uptime_ms: 0,
-                    interface: format!("{}<id>", args.interface_prefix),
-                    mtu: u32::from(args.mtu.unwrap_or(0)),
-                    listen: args.listen.to_string(),
-                    ctl_path: ctl_path.display().to_string(),
-                    packet_information: args.enable_packet_information,
-                    mpls: args.enable_mpls,
-                    pmtu,
-                    mpls_headroom: u32::from(args.mpls_headroom),
-                    stun_servers: args.stun_servers.clone(),
-                    candidate_filter_prefixes: args
-                        .candidate_filter_prefixes
-                        .iter()
-                        .map(|prefix| prefix.to_string())
-                        .collect(),
-                    local_ips: Vec::new(),
-                };
-                if args.enable_mpls {
-                    utils::init_mpls()?;
-                }
-                let mesh = Mesh::new(id);
-                let igp = Igp::new(id, mesh.clone()).await?;
-                let mgr = ConnManager::new(id, mesh.clone(), args.token, args.servers, args.listen)
-                    .await?;
-                let ips = Arc::new(Mutex::new(HashMap::new()));
-                let dm = Rc::new(Mutex::new(TunManager::new(
-                    args.interface_prefix,
-                    args.enable_packet_information,
-                    args.enable_mpls,
-                    args.mpls_headroom,
-                    args.pmtu_floor,
-                    ipv6,
-                    args.ipv6_subnet,
-                    args.mtu,
-                )?));
-                let transport_config = crate::transport::TransportConfig {
-                    stun_servers: args
-                        .stun_servers
-                        .iter()
-                        .map(|server| crate::transport::StunServer::parse(server))
-                        .collect::<Result<Vec<_>>>()?,
-                    candidate_filter_prefixes: args.candidate_filter_prefixes.clone(),
-                    pmtu,
-                    ..Default::default()
-                };
-                let registry = Registry::new(id, mesh.clone(), dm.clone(), name, ips).await?;
-                let fm = FullMesh::new(
-                    id,
-                    mesh.clone(),
-                    registry.clone(),
-                    dm.clone(),
-                    transport_config,
-                    !args.no_encrypt_local,
-                    pmtu,
-                )
-                .await?;
-                let metrics = args.metrics_listen.map(|addr| {
-                    let state = metrics::MetricsState::new(
-                        mesh.clone(),
-                        igp.clone(),
-                        fm.clone(),
-                        registry.clone(),
-                        info.clone(),
-                        started_at,
-                    );
-                    (addr, state)
-                });
-                let _uapi =
-                    Uapi::new(mesh, igp, fm, registry, mgr, info, started_at, ctl_path).await?;
-                if let Some((addr, state)) = metrics {
-                    metrics::start(addr, state).await?;
-                }
-
-                pending().await
-            };
-            result
-        })
-        .await?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ipv6_interface_id_is_derived_from_the_node_id() {
-        let prefix: Ipv6Cidr = "2001:db8::/64".parse().unwrap();
-        assert_eq!(
-            ipv6_address(prefix, 0x1234).unwrap(),
-            "2001:db8::1234".parse::<Ipv6Addr>().unwrap()
+    let started_at = std::time::Instant::now();
+    let local = identities.snapshot();
+    let id = local.cert.node_id();
+    let info = DaemonInfo {
+        id,
+        name: local.cert.name().to_owned(),
+        uapi_version: cryonet_uapi::UAPI_VERSION,
+        cert_not_after_unix_secs: local.cert.not_after(),
+        ca_earliest_not_after_unix_secs: local.pool.earliest_not_after(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        uptime_ms: 0,
+        interface: format!("{}*", args.interface_prefix),
+        mtu: u32::from(args.mtu.unwrap_or(0)),
+        listen: args
+            .listen
+            .map_or_else(String::new, |addr| addr.to_string()),
+        ctl_path: ctl_path.display().to_string(),
+        pmtu,
+        stun_servers: args.stun_servers.clone(),
+        candidate_filter_prefixes: args
+            .candidate_filter_prefixes
+            .iter()
+            .map(|prefix| prefix.to_string())
+            .collect(),
+        local_routes: local
+            .cert
+            .routes()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    };
+    for address in args.stun_listen {
+        crate::transport::start_stun_server_with_mark(address, args.fwmark, timing).await?;
+    }
+    let mesh = Mesh::with_timing(id, timing);
+    let igp = Igp::new(id, mesh.clone(), timing).await?;
+    let dm = Rc::new(Mutex::new(TunManager::new(
+        args.interface_prefix,
+        &local.cert,
+        networks.clone(),
+        timing,
+        args.pmtu_floor,
+        args.mtu,
+    )?));
+    let (local_routes_tx, local_routes) = watch::channel(local.cert.routes().to_vec());
+    let transport_config = crate::transport::TransportConfig {
+        managed_tuns: dm.lock().await.managed_indices(),
+        networks,
+        local_routes,
+        timing,
+        stun_servers: args
+            .stun_servers
+            .iter()
+            .map(|server| crate::transport::StunServer::parse(server))
+            .collect::<Result<Vec<_>>>()?,
+        candidate_filter_prefixes: args.candidate_filter_prefixes.clone(),
+        underlay_interfaces: args.underlay_interfaces,
+        exclude_interfaces: args.exclude_interfaces,
+        fwmark: args.fwmark,
+        udp_port_range: args.udp_port_range,
+        pmtu,
+        ..Default::default()
+    };
+    drop(local);
+    let registry = Registry::new(id, mesh.clone(), identities.clone(), timing).await?;
+    let fm = FullMesh::new(
+        id,
+        mesh.clone(),
+        registry.clone(),
+        dm,
+        transport_config.clone(),
+        pmtu,
+        identities.clone(),
+        timing,
+    )
+    .await?;
+    let _monitor = crate::transport::monitor_underlay(transport_config, {
+        let fm = fm.clone();
+        move || fm.network_changed()
+    })?;
+    let mgr = ConnManager::new(
+        mesh.clone(),
+        identities.clone(),
+        args.servers,
+        args.listen,
+        args.fwmark,
+        timing,
+    )
+    .await?;
+    let metrics = args.metrics_listen.map(|addr| {
+        let state = metrics::MetricsState::new(
+            mesh.clone(),
+            igp.clone(),
+            fm.clone(),
+            registry.clone(),
+            info.clone(),
+            started_at,
+            identities.clone(),
         );
-        assert_eq!(
-            ipv6_address(prefix, 0).unwrap(),
-            "2001:db8::".parse::<Ipv6Addr>().unwrap()
-        );
-        assert_eq!(
-            ipv6_address(prefix, u64::MAX).unwrap(),
-            "2001:db8::ffff:ffff:ffff:ffff".parse::<Ipv6Addr>().unwrap()
-        );
+        (addr, state)
+    });
+    let _uapi = Uapi::new(
+        mesh.clone(),
+        igp,
+        fm,
+        registry,
+        mgr,
+        info,
+        started_at,
+        ctl_path,
+        timing,
+        identities.clone(),
+    )
+    .await?;
+    if let Some((addr, state)) = metrics {
+        metrics::start(addr, state).await?;
     }
 
-    #[test]
-    fn ipv6_prefixes_longer_than_a_64_are_rejected() {
-        let prefix: Ipv6Cidr = "2001:db8::/65".parse().unwrap();
-        assert!(ipv6_address(prefix, 1).is_err());
+    let mut certificate_check = utils::delayed_interval(timing.cert_interval());
+    loop {
+        tokio::select! {
+            Some(()) = hup.recv() => {
+                match identities.reload().await {
+                    Ok(()) => {
+                        local_routes_tx.send_replace(identities.snapshot().cert.routes().to_vec());
+                        info!("Reloaded certificates and blocklist");
+                    }
+                    Err(err) => {
+                        warn!("Keeping previous certificates and blocklist after reload failed: {err:#}");
+                        continue;
+                    }
+                }
+            }
+            _ = certificate_check.tick() => {}
+        }
+        mesh.revalidate_links(identities.clone()).await?;
     }
 }

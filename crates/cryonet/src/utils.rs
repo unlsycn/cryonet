@@ -2,22 +2,8 @@ use std::time::Duration;
 
 pub(crate) use tokio::time::{Instant, Interval, MissedTickBehavior, interval, timeout};
 
-pub(crate) fn init_mpls() -> anyhow::Result<()> {
-    const PLATFORM_LABELS: &str = "/proc/sys/net/mpls/platform_labels";
-    let labels = std::fs::read_to_string(PLATFORM_LABELS)
-        .map_err(|err| anyhow::anyhow!("MPLS is not available: {err}"))?;
-    if labels.trim() == "0" {
-        std::fs::write(PLATFORM_LABELS, "1048575\n")
-            .map_err(|err| anyhow::anyhow!("Failed to set net.mpls.platform_labels: {err}"))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn enable_mpls_input(interface: &str) -> anyhow::Result<()> {
-    let path = format!("/proc/sys/net/mpls/conf/{interface}/input");
-    std::fs::write(&path, "1\n")
-        .map_err(|err| anyhow::anyhow!("Failed to enable MPLS input on {interface}: {err}"))?;
-    Ok(())
+pub(crate) fn is_initiator(me: u64, peer: u64) -> bool {
+    (me < peer) ^ (((me ^ peer) & 1) != 0)
 }
 
 pub(crate) fn jitter(period: Duration, ratio: f64) -> Duration {
@@ -28,11 +14,6 @@ pub(crate) fn jitter(period: Duration, ratio: f64) -> Duration {
 pub(crate) fn jitter_up(period: Duration, ratio: f64) -> Duration {
     let ratio = ratio.clamp(0.0, 1.0);
     period.mul_f64(1.0 + ratio * rand::random::<f64>())
-}
-
-pub(crate) fn jitter_down(period: Duration, ratio: f64) -> Duration {
-    let ratio = ratio.clamp(0.0, 1.0);
-    period.mul_f64(1.0 - ratio * rand::random::<f64>())
 }
 
 pub(crate) fn delayed_interval(period: Duration) -> Interval {
@@ -60,10 +41,6 @@ mod tests {
             jitter_up(Duration::from_secs(3), 0.0),
             Duration::from_secs(3)
         );
-        assert_eq!(
-            jitter_down(Duration::from_secs(3), 0.0),
-            Duration::from_secs(3)
-        );
     }
 
     #[test]
@@ -77,9 +54,6 @@ mod tests {
 
             let value = jitter_up(period, 0.2);
             assert!(value >= period && value <= Duration::from_secs(13));
-
-            let value = jitter_down(period, 0.2);
-            assert!(value >= Duration::from_secs(8) && value <= period);
         }
         assert!(values.iter().any(|value| *value != values[0]));
     }
