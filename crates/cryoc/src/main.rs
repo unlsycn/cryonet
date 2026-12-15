@@ -3,16 +3,17 @@ mod cert;
 use std::{
     collections::HashMap,
     env::var,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
 use clap::Parser;
 use clap_num::maybe_hex;
+use cryonet_cert::format_node_id;
 use cryonet_uapi::{
     ConnState, CryonetUapi, DaemonInfo, FullMeshStatus, IgpRoute, IgpStatus, LinkInfo, NodeId,
-    NodeInfo, ServerInfo, Stats,
+    NodeInfo, NodeName, ServerInfo, Stats,
 };
 use tempfile::tempdir;
 use tokio::net::UnixDatagram;
@@ -74,51 +75,38 @@ fn format_cost(cost: u32) -> String {
 }
 
 fn node_label(names: &HashMap<NodeId, String>, node: NodeId) -> String {
+    let id = format_node_id(node);
     match names.get(&node) {
-        Some(name) if !name.is_empty() => format!("{name} ({node:X})"),
-        _ => format!("{node:X}"),
+        Some(name) if !name.is_empty() => format!("{name} ({id})"),
+        _ => id,
     }
 }
 
-async fn send_request(
-    socket: &UnixDatagram,
-    ctl_path: &Path,
-    request: &CryonetUapi,
-    timeout: Duration,
-) -> Option<CryonetUapi> {
-    let request = serde_json::to_vec(request).ok()?;
-    socket.send_to(&request, ctl_path).await.ok()?;
+async fn send_request(socket: &UnixDatagram, request: CryonetUapi) -> Result<CryonetUapi> {
+    let timeout = match request {
+        CryonetUapi::Ping(_) => Duration::from_secs(65),
+        _ => Duration::from_secs(10),
+    };
+    socket.send(&serde_json::to_vec(&request)?).await?;
     let mut buf = vec![0u8; 1 << 20];
     let len = tokio::time::timeout(timeout, socket.recv(&mut buf))
         .await
-        .ok()?
-        .ok()?;
-    serde_json::from_slice(&buf[..len]).ok()
+        .map_err(|_| anyhow::anyhow!("timed out waiting for a response from the daemon"))??;
+    match serde_json::from_slice(&buf[..len])? {
+        CryonetUapi::Error(message) => bail!("{message}"),
+        response => Ok(response),
+    }
 }
 
-async fn fetch_names(
-    socket: &UnixDatagram,
-    ctl_path: &Path,
-    timeout: Duration,
-) -> HashMap<NodeId, String> {
-    let mut names = HashMap::new();
-    if let Some(CryonetUapi::GetInfoResponse(info)) =
-        send_request(socket, ctl_path, &CryonetUapi::GetInfo, timeout).await
-        && !info.name.is_empty()
-    {
-        names.insert(info.id, info.name);
+// Names are optional labels. If lookup fails, show the result with node IDs.
+async fn fetch_names(socket: &UnixDatagram) -> HashMap<NodeId, String> {
+    match send_request(socket, CryonetUapi::GetNodeNames).await {
+        Ok(CryonetUapi::GetNodeNamesResponse(entries)) => entries
+            .into_iter()
+            .map(|NodeName(id, name)| (id, name))
+            .collect(),
+        _ => HashMap::new(),
     }
-    if let Some(CryonetUapi::GetNodesResponse(nodes)) =
-        send_request(socket, ctl_path, &CryonetUapi::GetNodes, timeout).await
-    {
-        names.extend(
-            nodes
-                .into_iter()
-                .filter(|node| !node.name.is_empty())
-                .map(|node| (node.id, node.name)),
-        );
-    }
-    names
 }
 
 fn table(headers: &[&str], rows: &[Vec<String>]) {
@@ -159,7 +147,7 @@ fn table(headers: &[&str], rows: &[Vec<String>]) {
 }
 
 fn kv(label: &str, value: impl std::fmt::Display) {
-    println!("  {label:<12}{value}");
+    println!("  {label:<12} {value}");
 }
 
 fn join_or_dash(values: &[String]) -> String {
@@ -325,6 +313,10 @@ fn print_full_mesh_peers(status: FullMeshStatus, names: &HashMap<NodeId, String>
         status.peers.len(),
         status.session
     );
+    println!(
+        "Echo {}ms, large probe {}ms, slow window {}",
+        status.echo_interval_ms, status.large_probe_interval_ms, status.slow_window_len
+    );
     if status.peers.is_empty() {
         println!("  (none)");
     } else {
@@ -332,33 +324,60 @@ fn print_full_mesh_peers(status: FullMeshStatus, names: &HashMap<NodeId, String>
             .peers
             .iter()
             .map(|peer| {
-                let rekey = format_ms(peer.last_rekey_ms);
-                let mtu = match (peer.path_mtu, peer.mpls_mtu) {
-                    (Some(path), Some(mpls)) if path != mpls => {
-                        format!("{path}/mpls:{mpls} {}", peer.mtu_state)
-                    }
-                    (Some(path), _) => format!("{path} {}", peer.mtu_state),
-                    _ => format!("- {}", peer.mtu_state),
+                let label = if peer.peer_name.is_empty() {
+                    peer.peer_id_hex.clone()
+                } else {
+                    format!("{} ({})", peer.peer_name, peer.peer_id_hex)
+                };
+                let age =
+                    |ms: Option<u64>| ms.map_or_else(|| "-".to_owned(), |ms| format_ms(ms as i64));
+                let mtu = match peer.pmtu {
+                    Some(path) => format!("{path} {}", peer.mtu_state),
+                    None => peer.mtu_state.to_string(),
+                };
+                let milliseconds = |value: Option<f64>| {
+                    value.map_or_else(|| "-".to_owned(), |number| format!("{number:.1}"))
+                };
+                let loss = |value: Option<u32>| {
+                    value.map_or_else(|| "-".to_owned(), |number| number.to_string())
                 };
                 vec![
-                    node_label(names, peer.node),
+                    label,
                     peer.interface.as_deref().unwrap_or("-").to_owned(),
+                    format!("{:#x}", peer.cert_capabilities),
                     if peer.initiator {
                         "initiator"
                     } else {
                         "responder"
                     }
                     .to_owned(),
-                    peer.conn_gen.to_string(),
                     format_state(peer.state).to_owned(),
                     mtu,
+                    format!("{}/{}", peer.local_path_gen, peer.remote_path_gen),
+                    peer.key_epoch.to_string(),
+                    peer.roamed_count.to_string(),
+                    format!(
+                        "{}/{}",
+                        milliseconds(peer.rtt_ms),
+                        milliseconds(peer.rtt_var_ms)
+                    ),
+                    format!("{}/{}", loss(peer.tx_loss_ppm), loss(peer.rx_loss_ppm)),
+                    peer.sample_seq.to_string(),
+                    peer.baseline_ready.to_string(),
+                    peer.spoofed_packets_dropped.to_string(),
+                    if peer.sample_seq == 0 {
+                        "-".to_owned()
+                    } else {
+                        format!("{}ms", peer.last_sample_age_ms)
+                    },
+                    peer.cert_not_after_unix_secs
+                        .map_or("-".to_owned(), |timestamp| timestamp.to_string()),
                     format_bytes(peer.sent),
                     format_bytes(peer.received),
-                    format_ms(peer.last_recv_ms),
-                    rekey,
-                    peer.key_index
-                        .map_or("-".to_owned(), |index| u8::from(index).to_string()),
-                    peer.selected_candidate.as_deref().unwrap_or("-").to_owned(),
+                    age(peer.last_recv_ms),
+                    age(peer.last_rekey_ms),
+                    peer.selected_candidate
+                        .map_or_else(|| "-".to_owned(), |addr| addr.to_string()),
                 ]
             })
             .collect::<Vec<_>>();
@@ -366,15 +385,24 @@ fn print_full_mesh_peers(status: FullMeshStatus, names: &HashMap<NodeId, String>
             &[
                 "NODE",
                 "IFACE",
-                "ROLE",
-                "GEN",
+                "CERT CAPS",
+                "HANDSHAKE",
                 "STATE",
                 "MTU",
+                "PATH GEN L/R",
+                "KEY EPOCH",
+                "ROAMS",
+                "RTT/VAR MS",
+                "LOSS TX/RX PPM",
+                "SAMPLE SEQ",
+                "BASELINE READY",
+                "SPOOF DROPS",
+                "SAMPLE AGE",
+                "CERT EXPIRES UTC SEC",
                 "TX",
                 "RX",
                 "LAST RX",
                 "REKEY",
-                "KEY",
                 "CANDIDATE",
             ],
             &rows,
@@ -398,8 +426,7 @@ fn print_full_mesh_peers(status: FullMeshStatus, names: &HashMap<NodeId, String>
     }
 }
 
-fn print_nodes(mut nodes: Vec<NodeInfo>) {
-    nodes.sort_by_key(|node| node.id);
+fn print_nodes(nodes: Vec<NodeInfo>) {
     println!("REGISTRY NODES ({})", nodes.len());
     if nodes.is_empty() {
         println!("  (none)");
@@ -408,15 +435,20 @@ fn print_nodes(mut nodes: Vec<NodeInfo>) {
     let rows = nodes
         .iter()
         .map(|node| {
+            let id = format_node_id(node.id);
             let label = if node.name.is_empty() {
-                format!("{:X}", node.id)
+                id
             } else {
-                format!("{} ({:X})", node.name, node.id)
+                format!("{} ({id})", node.name)
             };
-            vec![label, format_ms(node.last_seen_ms), join_or_dash(&node.ips)]
+            vec![
+                label,
+                format_ms(node.last_seen_ms),
+                join_or_dash(&node.routes),
+            ]
         })
         .collect::<Vec<_>>();
-    table(&["NODE", "LAST SEEN", "IPS"], &rows);
+    table(&["NODE", "LAST SEEN", "ROUTES"], &rows);
 }
 
 fn print_servers(servers: Vec<ServerInfo>, names: &HashMap<NodeId, String>) {
@@ -451,12 +483,25 @@ fn print_servers(servers: Vec<ServerInfo>, names: &HashMap<NodeId, String>) {
 
 fn print_info(info: DaemonInfo) {
     println!("CRYONET {}", info.version);
+    let id = format_node_id(info.id);
     let node = if info.name.is_empty() {
-        format!("0x{:X}", info.id)
+        id
     } else {
-        format!("{} (0x{:X})", info.name, info.id)
+        format!("{} ({id})", info.name)
     };
+    kv("UAPI", info.uapi_version);
     kv("NODE", node);
+    kv(
+        "CERT EXPIRY",
+        format!("{} (Unix seconds)", info.cert_not_after_unix_secs),
+    );
+    kv(
+        "CA EXPIRY",
+        format!(
+            "{} (earliest, Unix seconds)",
+            info.ca_earliest_not_after_unix_secs
+        ),
+    );
     kv("UPTIME", format_ms(info.uptime_ms as i64));
     kv("INTERFACE", info.interface);
     kv(
@@ -467,22 +512,17 @@ fn print_info(info: DaemonInfo) {
             info.mtu.to_string()
         },
     );
-    kv("LISTEN", info.listen);
     kv(
-        "PACKET INFO",
-        if info.packet_information { "on" } else { "off" },
-    );
-    kv("MPLS", if info.mpls { "on" } else { "off" });
-    kv(
-        "PMTU",
-        if info.pmtu {
-            format!("on (headroom {})", info.mpls_headroom)
+        "LISTEN",
+        if info.listen.is_empty() {
+            "off"
         } else {
-            "off".to_owned()
+            &info.listen
         },
     );
+    kv("PMTU", if info.pmtu { "on" } else { "off" });
     kv("CONTROL", info.ctl_path);
-    kv("LOCAL IPS", join_or_dash(&info.local_ips));
+    kv("LOCAL ROUTES", join_or_dash(&info.local_routes));
     kv("STUN SERVERS", join_or_dash(&info.stun_servers));
     kv("FILTERS", join_or_dash(&info.candidate_filter_prefixes));
 }
@@ -555,7 +595,7 @@ fn print_stats(stats: Stats) {
     let registry = &stats.registry;
     kv(
         "REGISTRY",
-        format!("nodes {} · ips {}", registry.nodes, registry.ips),
+        format!("nodes {} · routes {}", registry.nodes, registry.routes),
     );
 }
 
@@ -589,11 +629,19 @@ enum Subcommand {
     #[clap(alias = "sv")]
     Servers,
     Ping {
-        #[clap(value_parser = maybe_hex::<NodeId>)]
+        #[clap(value_parser = parse_node_id)]
         node_id: NodeId,
     },
     #[command(subcommand)]
     Cert(cert::Command),
+}
+
+fn parse_node_id(value: &str) -> Result<NodeId, String> {
+    if value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        u64::from_str_radix(value, 16).map_err(|error| error.to_string())
+    } else {
+        maybe_hex::<NodeId>(value)
+    }
 }
 
 fn resolve_ctl_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
@@ -629,44 +677,54 @@ async fn main() -> Result<()> {
         Subcommand::FullMeshPeers => CryonetUapi::GetFullMeshPeers,
         Subcommand::Info => CryonetUapi::GetInfo,
         Subcommand::Stats => CryonetUapi::GetStats,
-        Subcommand::Nodes => CryonetUapi::GetNodes,
+        Subcommand::Nodes => CryonetUapi::GetNodes { after: None },
         Subcommand::Servers => CryonetUapi::GetServers,
         Subcommand::Ping { node_id } => CryonetUapi::Ping(node_id),
     };
     let ctl_path = resolve_ctl_path(args.ctl_path)?;
     let dir = tempdir()?;
     let socket = UnixDatagram::bind(dir.path().join("cryonetc"))?;
-    let names = fetch_names(&socket, &ctl_path, Duration::from_secs(5)).await;
+    socket.connect(ctl_path)?;
     let time = Instant::now();
-    let timeout = match request {
-        CryonetUapi::Ping(_) => Duration::from_secs(65),
-        _ => Duration::from_secs(10),
-    };
-    let request = serde_json::to_vec(&request)?;
-    socket.send_to(&request, &ctl_path).await?;
-
-    let mut buf = vec![0u8; 1 << 20];
-    let len = tokio::time::timeout(timeout, socket.recv(&mut buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for a response from the daemon"))??;
-    let response: CryonetUapi = serde_json::from_slice(&buf[..len])?;
-
+    let response = send_request(&socket, request).await?;
     match response {
-        CryonetUapi::GetLinksResponse(links) => print_links(links, &names),
-        CryonetUapi::GetRoutesResponse(routes) => print_routes(routes, &names),
-        CryonetUapi::GetIgpRoutesResponse(routes) => print_igp_routes(routes, &names),
-        CryonetUapi::GetIgpStatusResponse(status) => print_igp_status(status, &names),
-        CryonetUapi::GetFullMeshPeersResponse(status) => print_full_mesh_peers(status, &names),
-        CryonetUapi::GetNodesResponse(nodes) => print_nodes(nodes),
-        CryonetUapi::GetServersResponse(servers) => print_servers(servers, &names),
+        CryonetUapi::GetLinksResponse(links) => print_links(links, &fetch_names(&socket).await),
+        CryonetUapi::GetRoutesResponse(routes) => print_routes(routes, &fetch_names(&socket).await),
+        CryonetUapi::GetIgpRoutesResponse(routes) => {
+            print_igp_routes(routes, &fetch_names(&socket).await)
+        }
+        CryonetUapi::GetIgpStatusResponse(status) => {
+            print_igp_status(status, &fetch_names(&socket).await)
+        }
+        CryonetUapi::GetFullMeshPeersResponse(status) => {
+            let names = if status.pending.is_empty() {
+                HashMap::new()
+            } else {
+                fetch_names(&socket).await
+            };
+            print_full_mesh_peers(status, &names);
+        }
+        CryonetUapi::GetNodesResponse(first) => {
+            let mut nodes = first.nodes;
+            let mut cursor = first.next;
+            while let Some(after) = cursor {
+                let request = CryonetUapi::GetNodes { after: Some(after) };
+                let CryonetUapi::GetNodesResponse(page) = send_request(&socket, request).await?
+                else {
+                    bail!("expected another page of nodes");
+                };
+                nodes.extend(page.nodes);
+                cursor = page.next;
+            }
+            print_nodes(nodes);
+        }
+        CryonetUapi::GetServersResponse(servers) => {
+            print_servers(servers, &fetch_names(&socket).await)
+        }
         CryonetUapi::GetInfoResponse(info) => print_info(info),
         CryonetUapi::GetStatsResponse(stats) => print_stats(stats),
         CryonetUapi::Pong => {
             println!("PONG  {} ms", time.elapsed().as_millis());
-        }
-        CryonetUapi::Error(message) => {
-            eprintln!("error: {message}");
-            std::process::exit(1);
         }
         _ => println!("Unexpected response: {response:?}"),
     }

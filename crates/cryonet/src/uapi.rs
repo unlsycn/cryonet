@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    connection::ConnManagerHandle,
+    connection::{ConnManagerHandle, IdentityStore},
     fullmesh::{FullMeshHandle, registry::RegistryHandle},
     mesh::{
         MeshHandle,
@@ -16,7 +16,7 @@ use crate::{
     },
 };
 use anyhow::{Error, Result};
-use cryonet_uapi::{ConnState, CryonetUapi, DaemonInfo, FullMeshStats, Stats};
+use cryonet_uapi::{CryonetUapi, DaemonInfo, FullMeshStats, Stats};
 use sactor::sactor;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -31,27 +31,10 @@ use uuid::Uuid;
 pub(crate) async fn collect_stats(
     mesh: &MeshHandle,
     igp: &IgpHandle,
-    fm: &FullMeshHandle,
+    fullmesh: FullMeshStats,
     registry: &RegistryHandle,
     uptime_ms: u64,
 ) -> Result<Stats> {
-    let status = fm.get_peers().await?;
-    let fullmesh = FullMeshStats {
-        peers: status.peers.len() as u64,
-        connected: status
-            .peers
-            .iter()
-            .filter(|peer| peer.state == ConnState::Connected)
-            .count() as u64,
-        connecting: status
-            .peers
-            .iter()
-            .filter(|peer| peer.state == ConnState::Connecting)
-            .count() as u64,
-        pending: status.pending.len() as u64,
-        sent: status.peers.iter().map(|peer| peer.sent).sum(),
-        received: status.peers.iter().map(|peer| peer.received).sum(),
-    };
     Ok(Stats {
         uptime_ms,
         mesh: mesh.get_stats().await?,
@@ -70,6 +53,7 @@ pub(crate) struct Uapi {
     registry: RegistryHandle,
     mgr: ConnManagerHandle,
     info: DaemonInfo,
+    identities: IdentityStore,
     started_at: StdInstant,
 
     socket: UnixDatagram,
@@ -101,34 +85,8 @@ impl Uapi {
         info: DaemonInfo,
         started_at: StdInstant,
         path: PathBuf,
-    ) -> Result<UapiHandle> {
-        Self::new_with_parameters(
-            mesh,
-            igp,
-            fm,
-            registry,
-            mgr,
-            info,
-            started_at,
-            path,
-            Duration::from_secs(30),
-            Duration::from_secs(60),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn new_with_parameters(
-        mesh: MeshHandle,
-        igp: IgpHandle,
-        fm: FullMeshHandle,
-        registry: RegistryHandle,
-        mgr: ConnManagerHandle,
-        info: DaemonInfo,
-        started_at: StdInstant,
-        path: PathBuf,
-        gc_interval: Duration,
-        ping_timeout: Duration,
+        timing: crate::config::Timing,
+        identities: IdentityStore,
     ) -> Result<UapiHandle> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -136,7 +94,7 @@ impl Uapi {
             create_dir_all(parent).await?;
         }
         let _ = remove_file(&path).await;
-        let socket = UnixDatagram::bind(path).unwrap();
+        let socket = UnixDatagram::bind(path)?;
         let packet_rx = mesh
             .add_dispatchee(Box::new(|packet| {
                 packet
@@ -153,12 +111,13 @@ impl Uapi {
             registry,
             mgr,
             info,
+            identities,
             started_at,
             socket,
             buf: [0u8; 1024],
             packet_rx,
-            gc_ticker: interval(gc_interval),
-            ping_timeout,
+            gc_ticker: interval(timing.hard_timeout()),
+            ping_timeout: timing.hard_timeout() * 2,
             ping: HashMap::new(),
         });
         tokio::task::spawn_local(future);
@@ -247,20 +206,29 @@ impl Uapi {
             GetRoutes => GetRoutesResponse(self.mesh.get_routes().await?),
             GetIgpRoutes => GetIgpRoutesResponse(self.igp.get_routes().await?),
             GetIgpStatus => GetIgpStatusResponse(self.igp.get_status().await?),
-            GetFullMeshPeers => GetFullMeshPeersResponse(self.fm.get_peers().await?),
-            GetNodes => GetNodesResponse(self.registry.get_nodes().await?),
+            GetFullMeshPeers => GetFullMeshPeersResponse(self.fm.snapshot().await?.status),
+            GetNodeNames => GetNodeNamesResponse(self.registry.get_node_names().await?),
+            GetNodes { after } => GetNodesResponse(self.registry.get_nodes(after).await?),
             GetServers => GetServersResponse(self.mgr.get_servers().await?),
             GetInfo => {
                 let mut info = self.info.clone();
                 info.uptime_ms = self.started_at.elapsed().as_millis() as u64;
-                info.local_ips = self.registry.get_local_ips().await?;
+                let identity = self.identities.snapshot();
+                info.local_routes = identity
+                    .cert
+                    .routes()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                info.cert_not_after_unix_secs = identity.cert.not_after();
+                info.ca_earliest_not_after_unix_secs = identity.pool.earliest_not_after();
                 GetInfoResponse(info)
             }
             GetStats => GetStatsResponse(
                 collect_stats(
                     &self.mesh,
                     &self.igp,
-                    &self.fm,
+                    self.fm.snapshot().await?.stats,
                     &self.registry,
                     self.started_at.elapsed().as_millis() as u64,
                 )

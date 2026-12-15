@@ -9,6 +9,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
+    connection::IdentityStore,
     fullmesh::{FullMeshHandle, registry::RegistryHandle},
     mesh::{MeshHandle, igp::IgpHandle},
     uapi::collect_stats,
@@ -24,6 +25,7 @@ pub(crate) struct MetricsState {
     registry: RegistryHandle,
     info: DaemonInfo,
     started_at: Instant,
+    identities: IdentityStore,
 }
 
 impl MetricsState {
@@ -34,6 +36,7 @@ impl MetricsState {
         registry: RegistryHandle,
         info: DaemonInfo,
         started_at: Instant,
+        identities: IdentityStore,
     ) -> Self {
         Self {
             mesh,
@@ -42,15 +45,29 @@ impl MetricsState {
             registry,
             info,
             started_at,
+            identities,
         }
     }
 
     async fn render(&self) -> Result<String> {
-        let peers = self.fm.get_peers().await?;
+        let fullmesh = self.fm.snapshot().await?;
         let uptime_ms = self.started_at.elapsed().as_millis() as u64;
-        let stats =
-            collect_stats(&self.mesh, &self.igp, &self.fm, &self.registry, uptime_ms).await?;
-        Ok(render_metrics(&self.info, &stats, &peers))
+        let stats = collect_stats(
+            &self.mesh,
+            &self.igp,
+            fullmesh.stats,
+            &self.registry,
+            uptime_ms,
+        )
+        .await?;
+        let identity = self.identities.snapshot();
+        Ok(render_metrics(
+            &self.info,
+            &stats,
+            &fullmesh.status,
+            identity.cert.not_after(),
+            identity.pool.earliest_not_after(),
+        ))
     }
 }
 
@@ -134,9 +151,15 @@ async fn respond(stream: &mut TcpStream, status: &str, body: &str) -> Result<()>
     Ok(())
 }
 
-fn render_metrics(info: &DaemonInfo, stats: &Stats, peers: &FullMeshStatus) -> String {
+fn render_metrics(
+    info: &DaemonInfo,
+    stats: &Stats,
+    peers: &FullMeshStatus,
+    cert_not_after: u64,
+    ca_earliest_not_after: u64,
+) -> String {
     let mut out = String::with_capacity(8 * 1024);
-    let node_id = format!("{:X}", info.id);
+    let node_id = format!("{:016x}", info.id);
     let labels = format!(
         "node_id=\"{node_id}\",node_name=\"{}\",version=\"{}\"",
         escape_label(&info.name),
@@ -150,6 +173,19 @@ fn render_metrics(info: &DaemonInfo, stats: &Stats, peers: &FullMeshStatus) -> S
         "gauge",
     );
     let _ = writeln!(out, "cryonet_build_info{{{labels}}} 1");
+
+    gauge(
+        &mut out,
+        "cryonet_cert_not_after_timestamp_seconds",
+        "Local node certificate expiry as a Unix timestamp.",
+        cert_not_after,
+    );
+    gauge(
+        &mut out,
+        "cryonet_ca_earliest_not_after_timestamp_seconds",
+        "Earliest trusted CA expiry as a Unix timestamp.",
+        ca_earliest_not_after,
+    );
 
     metric(
         &mut out,
@@ -347,9 +383,9 @@ fn render_metrics(info: &DaemonInfo, stats: &Stats, peers: &FullMeshStatus) -> S
     );
     gauge(
         &mut out,
-        "cryonet_registry_ips",
-        "IPs in the registry.",
-        stats.registry.ips,
+        "cryonet_registry_routes",
+        "Certified routes in the registry.",
+        stats.registry.routes,
     );
 
     let _ = writeln!(
@@ -372,6 +408,12 @@ fn render_metrics(info: &DaemonInfo, stats: &Stats, peers: &FullMeshStatus) -> S
         "# HELP cryonet_peer_path_mtu_bytes Current path MTU for a full-mesh peer."
     );
     let _ = writeln!(out, "# TYPE cryonet_peer_path_mtu_bytes gauge");
+    metric(
+        &mut out,
+        "cryonet_peer_pmtu_verified",
+        "Whether a probe confirmed the current path MTU.",
+        "gauge",
+    );
     let _ = writeln!(
         out,
         "# HELP cryonet_peer_mtu_state Current PMTU state for a full-mesh peer."
@@ -382,16 +424,151 @@ fn render_metrics(info: &DaemonInfo, stats: &Stats, peers: &FullMeshStatus) -> S
         "# HELP cryonet_peer_conn_gen Full-mesh connection generation for a peer."
     );
     let _ = writeln!(out, "# TYPE cryonet_peer_conn_gen gauge");
+    let _ = writeln!(
+        out,
+        "# HELP cryonet_peer_local_path_gen Local peer path generation."
+    );
+    let _ = writeln!(out, "# TYPE cryonet_peer_local_path_gen gauge");
+    let _ = writeln!(
+        out,
+        "# HELP cryonet_peer_remote_path_gen Remote peer path generation."
+    );
+    let _ = writeln!(out, "# TYPE cryonet_peer_remote_path_gen gauge");
+    let _ = writeln!(out, "# HELP cryonet_peer_key_epoch Active peer key epoch.");
+    let _ = writeln!(out, "# TYPE cryonet_peer_key_epoch gauge");
+    let _ = writeln!(
+        out,
+        "# HELP cryonet_peer_rtt_ms Smoothed peer round trip time."
+    );
+    let _ = writeln!(out, "# TYPE cryonet_peer_rtt_ms gauge");
+    let _ = writeln!(out, "# HELP cryonet_peer_rtt_var_ms Peer RTT variation.");
+    let _ = writeln!(out, "# TYPE cryonet_peer_rtt_var_ms gauge");
+    let _ = writeln!(
+        out,
+        "# HELP cryonet_peer_tx_loss_ppm Outbound effective packet loss in parts per million."
+    );
+    let _ = writeln!(out, "# TYPE cryonet_peer_tx_loss_ppm gauge");
+    let _ = writeln!(
+        out,
+        "# HELP cryonet_peer_rx_loss_ppm Inbound effective packet loss in parts per million."
+    );
+    let _ = writeln!(out, "# TYPE cryonet_peer_rx_loss_ppm gauge");
+    let _ = writeln!(
+        out,
+        "# HELP cryonet_peer_roamed_total Authenticated endpoint roam count."
+    );
+    let _ = writeln!(out, "# TYPE cryonet_peer_roamed_total counter");
+    let _ = writeln!(
+        out,
+        "# HELP cryonet_peer_certificate_not_after_timestamp_seconds Peer certificate expiry as a Unix timestamp."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE cryonet_peer_certificate_not_after_timestamp_seconds gauge"
+    );
 
+    metric(
+        &mut out,
+        "cryonet_peer_spoofed_packets_dropped_total",
+        "Packets dropped by certificate source address validation.",
+        "counter",
+    );
+    metric(
+        &mut out,
+        "cryonet_peer_baseline_ready",
+        "Whether both directions have a usable baseline.",
+        "gauge",
+    );
+    metric(
+        &mut out,
+        "cryonet_peer_sample_seq",
+        "Settled probe sequence in the current path generation.",
+        "gauge",
+    );
+    metric(
+        &mut out,
+        "cryonet_peer_last_sample_age_ms",
+        "Age of the latest settled probe in milliseconds.",
+        "gauge",
+    );
+    metric(
+        &mut out,
+        "cryonet_peer_cert_capabilities",
+        "Peer certificate capability mask.",
+        "gauge",
+    );
     for peer in &peers.peers {
-        let node = format!("{:X}", peer.node);
+        let node = &peer.peer_id_hex;
         let interface = peer.interface.as_deref().unwrap_or("");
         let peer_labels = format!(
             "node_id=\"{node}\",interface=\"{}\"",
             escape_label(interface)
         );
+        let _ = writeln!(
+            out,
+            "cryonet_peer_spoofed_packets_dropped_total{{{peer_labels}}} {}",
+            peer.spoofed_packets_dropped
+        );
+        let _ = writeln!(
+            out,
+            "cryonet_peer_baseline_ready{{{peer_labels}}} {}",
+            u8::from(peer.baseline_ready)
+        );
+        let _ = writeln!(
+            out,
+            "cryonet_peer_sample_seq{{{peer_labels}}} {}",
+            peer.sample_seq
+        );
+        let _ = writeln!(
+            out,
+            "cryonet_peer_last_sample_age_ms{{{peer_labels}}} {}",
+            peer.last_sample_age_ms
+        );
+        let _ = writeln!(
+            out,
+            "cryonet_peer_cert_capabilities{{{peer_labels}}} {}",
+            peer.cert_capabilities
+        );
         let up = u8::from(peer.state == ConnState::Connected);
         let _ = writeln!(out, "cryonet_peer_up{{{peer_labels}}} {up}");
+        let _ = writeln!(
+            out,
+            "cryonet_peer_local_path_gen{{{peer_labels}}} {}",
+            peer.local_path_gen
+        );
+        let _ = writeln!(
+            out,
+            "cryonet_peer_remote_path_gen{{{peer_labels}}} {}",
+            peer.remote_path_gen
+        );
+        let _ = writeln!(
+            out,
+            "cryonet_peer_key_epoch{{{peer_labels}}} {}",
+            peer.key_epoch
+        );
+        if let Some(rtt) = peer.rtt_ms {
+            let _ = writeln!(out, "cryonet_peer_rtt_ms{{{peer_labels}}} {rtt}");
+        }
+        if let Some(variation) = peer.rtt_var_ms {
+            let _ = writeln!(out, "cryonet_peer_rtt_var_ms{{{peer_labels}}} {variation}");
+        }
+        if let Some(loss) = peer.tx_loss_ppm {
+            let _ = writeln!(out, "cryonet_peer_tx_loss_ppm{{{peer_labels}}} {loss}");
+        }
+        if let Some(loss) = peer.rx_loss_ppm {
+            let _ = writeln!(out, "cryonet_peer_rx_loss_ppm{{{peer_labels}}} {loss}");
+        }
+        let _ = writeln!(
+            out,
+            "cryonet_peer_roamed_total{{{peer_labels}}} {}",
+            peer.roamed_count
+        );
+        if let Some(expiry) = peer.cert_not_after_unix_secs {
+            let _ = writeln!(
+                out,
+                "cryonet_peer_certificate_not_after_timestamp_seconds{{{peer_labels}}} {expiry}"
+            );
+        }
         let _ = writeln!(
             out,
             "cryonet_peer_sent_bytes_total{{{peer_labels}}} {}",
@@ -402,18 +579,21 @@ fn render_metrics(info: &DaemonInfo, stats: &Stats, peers: &FullMeshStatus) -> S
             "cryonet_peer_received_bytes_total{{{peer_labels}}} {}",
             peer.received
         );
-        let _ = writeln!(
-            out,
-            "cryonet_peer_conn_gen{{{peer_labels}}} {}",
-            peer.conn_gen
-        );
-        if let Some(mtu) = peer.path_mtu {
+        if let Some(generation) = peer.conn_gen {
+            let _ = writeln!(out, "cryonet_peer_conn_gen{{{peer_labels}}} {generation}");
+        }
+        if let Some(mtu) = peer.pmtu {
             let _ = writeln!(out, "cryonet_peer_path_mtu_bytes{{{peer_labels}}} {mtu}");
         }
         let _ = writeln!(
             out,
+            "cryonet_peer_pmtu_verified{{{peer_labels}}} {}",
+            u8::from(peer.pmtu_verified)
+        );
+        let _ = writeln!(
+            out,
             "cryonet_peer_mtu_state{{{peer_labels},state=\"{}\"}} 1",
-            escape_label(&peer.mtu_state)
+            peer.mtu_state
         );
     }
 
@@ -492,13 +672,19 @@ mod tests {
                 sent: 100,
                 received: 200,
             },
-            registry: RegistryStats { nodes: 1, ips: 2 },
+            registry: RegistryStats {
+                nodes: 1,
+                routes: 2,
+            },
         }
     }
 
     #[test]
     fn renders_prometheus_names_and_escapes_labels() {
         let info = DaemonInfo {
+            uapi_version: cryonet_uapi::UAPI_VERSION,
+            cert_not_after_unix_secs: 10,
+            ca_earliest_not_after_unix_secs: 20,
             id: 0x12,
             name: "node\"a".to_owned(),
             version: "test".to_owned(),
@@ -507,24 +693,27 @@ mod tests {
             mtu: 0,
             listen: "0.0.0.0:2333".to_owned(),
             ctl_path: "x".to_owned(),
-            packet_information: false,
-            mpls: false,
             pmtu: true,
-            mpls_headroom: 0,
             stun_servers: Vec::new(),
             candidate_filter_prefixes: Vec::new(),
-            local_ips: Vec::new(),
+            local_routes: Vec::new(),
         };
         let peers = FullMeshStatus {
+            echo_interval_ms: 2000,
+            large_probe_interval_ms: 5000,
+            slow_window_len: 32,
             session: 1,
             peers: Vec::new(),
             pending: Vec::new(),
         };
-        let out = render_metrics(&info, &stats(), &peers);
+        let out = render_metrics(&info, &stats(), &peers, 10, 20);
         assert!(out.contains("cryonet_build_info{"));
         assert!(out.contains("node_name=\"node\\\"a\""));
         assert!(out.contains("cryonet_mesh_routes 3"));
+        assert!(out.contains("cryonet_registry_routes 2"));
         assert!(out.contains("cryonet_fullmesh_sent_bytes_total 100"));
         assert!(out.contains("cryonet_uptime_seconds{"));
+        assert!(out.contains("cryonet_cert_not_after_timestamp_seconds 10"));
+        assert!(out.contains("cryonet_ca_earliest_not_after_timestamp_seconds 20"));
     }
 }
