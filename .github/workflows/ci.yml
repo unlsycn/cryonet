@@ -43,6 +43,17 @@ jobs:
           sudo timeout --kill-after=10 120 test/run-netns.sh test/auth_netns.sh
           sudo timeout --kill-after=10 120 test/run-netns.sh test/identity_reload_netns.sh
           sudo timeout --kill-after=10 180 test/run-netns.sh test/fullmesh_netns.sh
+      - name: BIRD 3 forwarding and five-node route selection
+        run: |
+          bird=$(nix build --no-link --print-out-paths nixpkgs#bird3)
+          sudo BIRD="$bird/bin/bird" BIRDC="$bird/bin/birdc" \
+            timeout --kill-after=10 480 test/run-netns.sh test/babel_cost_netns.sh
+      - name: Make cost.conf readable by the runner
+        if: always()
+        run: |
+          if [ -d test/results ]; then
+            sudo find test/results -type f -name cost.conf -exec chgrp "$(id -g)" {} +
+          fi
       - name: Upload netns results
         if: always()
         uses: actions/upload-artifact@v4
