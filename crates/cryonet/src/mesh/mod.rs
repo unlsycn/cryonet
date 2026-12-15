@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Error, Result};
 use async_trait::async_trait;
+use cryonet_cert::{Certificate, Fingerprint};
 use cryonet_uapi::{LinkInfo, MeshStats};
 use futures::future::join_all;
 use packet::{NodeId, Packet, PacketPayload, Payload};
@@ -18,8 +19,10 @@ use tokio::{
 use tracing::{debug, error, warn};
 
 use crate::{
+    config::Timing,
+    connection::IdentityStore,
     errors::CryonetError,
-    utils::{Instant, Interval, delayed_interval, jitter_up},
+    utils::{Instant, Interval, delayed_interval, is_initiator, jitter_up},
 };
 
 pub(crate) mod igp;
@@ -31,15 +34,14 @@ pub(crate) struct Mesh {
 
     id: NodeId,
     link_idle_timeout: Duration,
+    timing: Timing,
 
     pending: HashMap<(NodeId, u64), PendingPacket>,
     next_seq: u64,
     received: HashMap<NodeId, ReceivedWindow>,
     retry_ticker: Interval,
 
-    link_send: HashMap<NodeId, Box<dyn LinkSend>>,
-    link_recv_stop: HashMap<NodeId, watch::Sender<bool>>,
-    link_last_recv: HashMap<NodeId, Instant>,
+    links: HashMap<NodeId, Link>,
     routes: HashMap<NodeId, NodeId>,
     stats: MeshCounters,
     #[allow(clippy::type_complexity)]
@@ -65,8 +67,47 @@ pub(crate) trait LinkRecv: Send {
 pub(crate) enum LinkError {
     #[error("Link closed")]
     Closed,
+    #[error("Link failed: {0}")]
+    Failed(#[source] anyhow::Error),
     #[error("Unknown error: {0}")]
     Unknown(#[from] anyhow::Error),
+}
+
+struct Link {
+    instance_id: u64,
+    identity: Option<LinkIdentity>,
+    send: Box<dyn LinkSend>,
+    stop: watch::Sender<bool>,
+    last_recv: Instant,
+}
+
+pub(crate) struct LinkIdentity {
+    pub(crate) peer_cert: Certificate,
+    pub(crate) peer_boot_id: std::num::NonZeroU64,
+    pub(crate) local_fingerprint: Fingerprint,
+}
+
+pub(crate) enum LinkAuthentication {
+    Noise {
+        peer: Box<LinkIdentity>,
+        identities: IdentityStore,
+    },
+    #[cfg(test)]
+    Simulated(NodeId),
+}
+
+pub(crate) fn next_link_instance_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        next.checked_add(1)
+    })
+    .expect("WebSocket link instance IDs exhausted")
+}
+
+impl LinkError {
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Closed | Self::Failed(_))
+    }
 }
 
 struct PendingPacket {
@@ -90,64 +131,34 @@ struct MeshCounters {
 }
 
 // bit 0 is highest, bit n is highest - n
+#[derive(Default)]
 struct ReceivedWindow {
-    initialized: bool,
     highest: u64,
     bits: u64,
 }
 
 impl ReceivedWindow {
-    fn new() -> Self {
-        Self {
-            initialized: false,
-            highest: 0,
-            bits: 0,
-        }
+    fn contains(&self, seq: u64) -> bool {
+        let behind = self.highest.wrapping_sub(seq);
+        behind < 64 && self.bits & (1 << behind) != 0
     }
 
-    fn accept(&mut self, seq: u64) -> bool {
-        if !self.initialized {
-            self.initialized = true;
-            self.highest = seq;
-            self.bits = 1;
-            return true;
-        }
-
+    fn accept(&mut self, seq: u64) {
         let ahead = seq.wrapping_sub(self.highest);
-        if ahead == 0 {
-            if self.bits & 1 != 0 {
-                return false;
-            }
-            self.bits |= 1;
-            return true;
-        }
-        if ahead < 1 << 63 {
-            self.bits = if ahead >= 64 {
-                1
-            } else {
-                (self.bits << ahead) | 1
-            };
+        if self.bits == 0 || ahead < 1 << 63 {
+            self.bits = if ahead < 64 { self.bits << ahead } else { 0 } | 1;
             self.highest = seq;
-            return true;
+        } else {
+            // Deliver older packets even if they fall outside the window.
+            let behind = self.highest.wrapping_sub(seq);
+            if behind < 64 {
+                self.bits |= 1 << behind;
+            }
         }
-
-        let behind = self.highest.wrapping_sub(seq);
-        if behind >= 64 {
-            // too old to be tracked, accept it instead of silently dropping it
-            return true;
-        }
-        let mask = 1 << behind;
-        if self.bits & mask != 0 {
-            return false;
-        }
-        self.bits |= mask;
-        true
     }
 }
 
-const RELIABLE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const RELIABLE_RETRY_JITTER: f64 = 0.2;
-const RELIABLE_RETRY_TICK: Duration = Duration::from_millis(250);
 const RELIABLE_MAX_ATTEMPTS: u32 = 10;
 const MAX_PENDING_PER_PEER: usize = 256;
 const MAX_PENDING_TOTAL: usize = 8192;
@@ -167,26 +178,38 @@ fn initial_seq() -> u64 {
 pub(crate) enum MeshEvent {
     LinkUp(NodeId),
     LinkDown(NodeId),
+    PeerBoot(NodeId, u64),
 }
 
 #[sactor(pub(crate))]
 impl Mesh {
+    #[cfg(test)]
     pub(crate) fn new(id: NodeId) -> MeshHandle {
-        Self::new_with_parameters(id, Duration::from_secs(20))
+        Self::with_timing(id, Timing::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_parameters(id: NodeId, link_idle_timeout: Duration) -> MeshHandle {
+        Self::with_timing(
+            id,
+            Timing {
+                ws_hello: link_idle_timeout / 5,
+                ..Timing::default()
+            },
+        )
+    }
+
+    pub(crate) fn with_timing(id: NodeId, timing: Timing) -> MeshHandle {
         let (future, mesh) = Mesh::run(move |handle| Mesh {
             handle,
             id,
-            link_idle_timeout,
+            link_idle_timeout: timing.ws_timeout(),
+            timing,
             pending: HashMap::new(),
             next_seq: initial_seq(),
             received: HashMap::new(),
-            retry_ticker: delayed_interval(RELIABLE_RETRY_TICK),
-            link_send: HashMap::new(),
-            link_recv_stop: HashMap::new(),
-            link_last_recv: HashMap::new(),
+            retry_ticker: delayed_interval(timing.select_grace() / 4),
+            links: HashMap::new(),
             routes: HashMap::new(),
             stats: MeshCounters::default(),
             dispatchees: Vec::new(),
@@ -200,72 +223,68 @@ impl Mesh {
     async fn handle_packet(
         &mut self,
         from: NodeId,
+        instance_id: u64,
         packet: Result<Packet, LinkError>,
     ) -> Result<()> {
-        if self.link_send.contains_key(&from) {
-            self.link_last_recv.insert(from, Instant::now());
+        let Some(link) = self
+            .links
+            .get_mut(&from)
+            .filter(|link| link.instance_id == instance_id)
+        else {
+            return Ok(());
+        };
+        if packet.is_ok() {
+            link.last_recv = Instant::now();
         }
         let mut packet = match packet {
             Ok(packet) => packet,
-            Err(LinkError::Closed) => {
+            Err(err) => {
                 self.remove_link(from);
-                return Ok(());
+                return match err {
+                    LinkError::Closed => Ok(()),
+                    err => Err(err.into()),
+                };
             }
-            res => res?,
         };
-        debug!("Received packet: {packet:?}");
+        debug!(
+            "Received packet from {:016x} to {:016x}",
+            packet.src, packet.dst
+        );
         self.stats.received += 1;
         if packet.dst == self.id {
-            let Packet {
-                src,
-                dst,
-                ttl,
-                payload,
-            } = packet;
-            let payload = match payload {
+            let src = packet.src;
+            match packet.payload {
                 PacketPayload::Ack { seq } => {
-                    debug!("Received ack {seq} from node {src:X}");
+                    debug!("Received ack {seq} from node {src:016x}");
                     self.stats.reliable_acked += 1;
                     self.pending.remove(&(src, seq));
-                    return Ok(());
                 }
-                PacketPayload::Payload(payload) => payload,
+                PacketPayload::Payload(_) => {
+                    self.dispatch(packet);
+                }
                 PacketPayload::Reliable { seq, payload } => {
-                    if let Err(err) = self.send_ack(from, src, seq).await {
-                        debug!("Failed to acknowledge packet {seq} from node {src:X}: {err:?}");
-                    }
-                    let first = self
+                    if self
                         .received
-                        .entry(src)
-                        .or_insert_with(ReceivedWindow::new)
-                        .accept(seq);
-                    if !first {
-                        debug!("Dropping duplicate reliable packet {seq} from node {src:X}");
+                        .get(&src)
+                        .is_some_and(|window| window.contains(seq))
+                    {
                         self.stats.dropped_duplicate += 1;
-                        return Ok(());
+                    } else {
+                        packet.payload = PacketPayload::Payload(payload);
+                        if !self.dispatch(packet) {
+                            return Ok(());
+                        }
+                        self.received.entry(src).or_default().accept(seq);
                     }
-                    payload
-                }
-            };
-            let packet = Packet {
-                src,
-                dst,
-                ttl,
-                payload: PacketPayload::Payload(payload),
-            };
-            for (filter, dispatch) in self.dispatchees.iter() {
-                if filter(&packet) {
-                    if let Err(err) = dispatch.try_send(packet) {
-                        self.stats.dropped_dispatch_full += 1;
-                        warn!("Failed to dispatch packet to handler: {err}");
+                    if let Err(err) = self.send_ack(from, src, seq).await {
+                        debug!("Failed to acknowledge packet {seq} from node {src:016x}: {err:?}");
                     }
-                    break;
                 }
             }
         } else {
             // forward
             if packet.ttl == 0 {
-                debug!("Dropping packet to node {:X}: TTL expired", packet.dst);
+                debug!("Dropping packet to node {:016x}: TTL expired", packet.dst);
                 self.stats.dropped_ttl += 1;
                 return Ok(());
             }
@@ -276,23 +295,40 @@ impl Mesh {
         Ok(())
     }
 
+    #[skip]
+    fn dispatch(&mut self, packet: Packet) -> bool {
+        let Some((_, queue)) = self.dispatchees.iter().find(|(filter, _)| filter(&packet)) else {
+            return false;
+        };
+        if let Err(err) = queue.try_send(packet) {
+            self.stats.dropped_dispatch_full += 1;
+            warn!("Failed to dispatch packet to handler: {err}");
+            return false;
+        }
+        true
+    }
+
     async fn send_packet_internal(&mut self, packet: Packet) -> Result<()> {
-        let Some(next_hop) = self.routes.get(&packet.dst) else {
+        let Some(&next_hop) = self.routes.get(&packet.dst) else {
             self.stats.dropped_unreachable += 1;
             return Err(CryonetError::Unreachable(packet.dst).into());
         };
-        let Some(link) = self.link_send.get_mut(next_hop) else {
+        self.send_via(next_hop, packet).await
+    }
+
+    async fn send_via(&mut self, next_hop: NodeId, packet: Packet) -> Result<()> {
+        let Some(link) = self.links.get_mut(&next_hop) else {
             self.stats.dropped_unreachable += 1;
             return Err(CryonetError::Unreachable(packet.dst).into());
         };
         debug!(
-            "Sending packet {packet:?} to {:X} via link {next_hop:X}",
-            packet.dst,
+            "Sending packet from {:016x} to {:016x} via link {next_hop:016x}",
+            packet.src, packet.dst,
         );
         self.stats.sent += 1;
-        let res = link.send(packet).await;
-        if let Err(LinkError::Closed) = res {
-            self.remove_link(*next_hop);
+        let res = link.send.send(packet).await;
+        if res.as_ref().is_err_and(LinkError::is_terminal) {
+            self.remove_link(next_hop);
         }
         res?;
         Ok(())
@@ -319,24 +355,17 @@ impl Mesh {
         dst: NodeId,
         payload: Box<dyn Payload>,
     ) -> Result<()> {
-        let Some(link) = self.link_send.get_mut(&dst) else {
+        if !self.links.contains_key(&dst) {
             self.stats.dropped_unreachable += 1;
             return Err(CryonetError::NoSuchLink(dst).into());
-        };
+        }
         let packet = Packet {
             src: self.id,
             dst,
             ttl: 16,
             payload: PacketPayload::Payload(payload),
         };
-        debug!("Sending packet {packet:?} to {dst:X} via direct link");
-        self.stats.sent += 1;
-        let res = link.send(packet).await;
-        if let Err(LinkError::Closed) = res {
-            self.remove_link(dst);
-        }
-        res?;
-        Ok(())
+        self.send_via(dst, packet).await
     }
 
     #[no_reply]
@@ -354,12 +383,12 @@ impl Mesh {
                 payload: dyn_clone::clone_box(&*payload),
                 attempts: 1,
                 next_retry: Instant::now()
-                    + jitter_up(RELIABLE_RETRY_INTERVAL, RELIABLE_RETRY_JITTER),
+                    + jitter_up(self.timing.select_grace(), RELIABLE_RETRY_JITTER),
             },
         );
         if let Err(err) = self.send_reliable_packet(seq, dst, payload).await {
             // the destination may become routable later
-            debug!("Reliable packet {seq} to {dst:X} is not routable yet: {err:?}");
+            debug!("Reliable packet {seq} to {dst:016x} is not routable yet: {err:?}");
         }
         Ok(())
     }
@@ -382,7 +411,7 @@ impl Mesh {
         if let Some(victim) = victim {
             self.pending.remove(&victim);
             warn!(
-                "Reliable pending queue full; dropping packet {:X} to {:X}",
+                "Reliable pending queue full; dropping packet {:X} to {:016x}",
                 victim.1, victim.0
             );
         }
@@ -400,18 +429,8 @@ impl Mesh {
             ttl: 16,
             payload: PacketPayload::Reliable { seq, payload },
         };
-        if let Some(link) = self.link_send.get_mut(&dst) {
-            debug!("Sending reliable packet {seq} to {dst:X} via direct link");
-            self.stats.sent += 1;
-            let res = link.send(packet).await;
-            if let Err(LinkError::Closed) = res {
-                self.remove_link(dst);
-            }
-            res?;
-        } else {
-            self.send_packet_internal(packet).await?;
-        }
-        Ok(())
+        let next_hop = self.routes.get(&dst).copied().unwrap_or(dst);
+        self.send_via(next_hop, packet).await
     }
 
     async fn send_ack(&mut self, from: NodeId, dst: NodeId, seq: u64) -> Result<()> {
@@ -423,17 +442,11 @@ impl Mesh {
         };
         // the reverse path is valid for multi-hop packets and works before a
         // route back to the source is installed
-        if let Some(link) = self.link_send.get_mut(&from) {
-            self.stats.sent += 1;
-            let res = link.send(ack).await;
-            if let Err(LinkError::Closed) = res {
-                self.remove_link(from);
-            }
-            res?;
+        if self.links.contains_key(&from) {
+            self.send_via(from, ack).await
         } else {
-            self.send_packet_internal(ack).await?;
+            self.send_packet_internal(ack).await
         }
-        Ok(())
     }
 
     #[select]
@@ -453,14 +466,14 @@ impl Mesh {
             }
             if pending.attempts >= RELIABLE_MAX_ATTEMPTS {
                 warn!(
-                    "Giving up reliable packet {seq} to node {dst:X} after {} attempts",
+                    "Giving up reliable packet {seq} to node {dst:016x} after {} attempts",
                     pending.attempts
                 );
                 given_up += 1;
                 return false;
             }
             pending.attempts += 1;
-            pending.next_retry = now + jitter_up(RELIABLE_RETRY_INTERVAL, RELIABLE_RETRY_JITTER);
+            pending.next_retry = now + jitter_up(self.timing.select_grace(), RELIABLE_RETRY_JITTER);
             resend.push((*seq, *dst, dyn_clone::clone_box(&*pending.payload)));
             retried += 1;
             true
@@ -469,7 +482,7 @@ impl Mesh {
         self.stats.reliable_retries += retried;
         for (seq, dst, payload) in resend {
             if let Err(err) = self.send_reliable_packet(seq, dst, payload).await {
-                debug!("Reliable packet {seq} to {dst:X} is still unreachable: {err:?}");
+                debug!("Reliable packet {seq} to {dst:016x} is still unreachable: {err:?}");
             }
         }
         Ok(())
@@ -478,26 +491,27 @@ impl Mesh {
     #[no_reply]
     pub(crate) async fn broadcast_packet_local(&mut self, payload: Box<dyn Payload>) -> Result<()> {
         debug!("Broadcasting packet {payload:?} to all links");
-        self.stats.sent += self.link_send.len() as u64;
+        self.stats.sent += self.links.len() as u64;
         let futures = self
-            .link_send
+            .links
             .iter_mut()
             .map(|(dst, link)| async {
                 (
-                    link.send(Packet {
-                        src: self.id,
-                        dst: *dst,
-                        ttl: 16,
-                        payload: PacketPayload::Payload(dyn_clone::clone_box(&*payload)),
-                    })
-                    .await,
+                    link.send
+                        .send(Packet {
+                            src: self.id,
+                            dst: *dst,
+                            ttl: 16,
+                            payload: PacketPayload::Payload(dyn_clone::clone_box(&*payload)),
+                        })
+                        .await,
                     *dst,
                 )
             })
             .collect::<Vec<_>>();
         let results = join_all(futures).await;
         for (result, dst) in &results {
-            if let Err(LinkError::Closed) = result {
+            if result.as_ref().is_err_and(LinkError::is_terminal) {
                 self.remove_link(*dst);
             }
         }
@@ -518,45 +532,84 @@ impl Mesh {
         rx
     }
 
-    pub(crate) fn add_link(
+    pub(crate) fn add_authenticated_link(
+        &mut self,
+        instance_id: u64,
+        authentication: LinkAuthentication,
+        send: Box<dyn LinkSend>,
+        recv: Box<dyn LinkRecv>,
+        is_initiator: bool,
+    ) -> Result<bool> {
+        let (dst, peer) = match authentication {
+            LinkAuthentication::Noise { peer, identities } => {
+                let local = identities.snapshot();
+                anyhow::ensure!(
+                    local.cert.fingerprint() == peer.local_fingerprint,
+                    "local identity changed during WebSocket authentication"
+                );
+                local.verify_peer(&peer.peer_cert)?;
+                let dst = peer.peer_cert.node_id();
+                let _ = self
+                    .mesh_event_tx
+                    .send(MeshEvent::PeerBoot(dst, peer.peer_boot_id.get()));
+                (dst, Some(*peer))
+            }
+            #[cfg(test)]
+            LinkAuthentication::Simulated(node) => (node, None),
+        };
+        Ok(self.insert_link(dst, instance_id, peer, send, recv, is_initiator))
+    }
+
+    #[skip]
+    fn insert_link(
         &mut self,
         dst: NodeId,
+        instance_id: u64,
+        identity: Option<LinkIdentity>,
         send: Box<dyn LinkSend>,
         mut recv: Box<dyn LinkRecv>,
-        is_initiator: bool,
+        outbound: bool,
     ) -> bool {
-        if self.link_send.contains_key(&dst) {
-            // ensure keeping the same link for both sides to avoid duplicate links,
-            // unless the existing link is dead
-            let keep_new = is_initiator == (self.id < dst) || !self.link_is_alive(dst);
-            if !keep_new {
-                debug!(
-                    "Link to node {dst:X} already exists, keeping existing (is_initiator={is_initiator}, our id {:X}, dst {dst:X})",
-                    self.id,
-                );
+        let mut is_new_neighbor = !self.links.contains_key(&dst);
+        if let Some(old) = self.links.get(&dst) {
+            let mut restarted = false;
+            let mut renewed = false;
+            if let (Some(old), Some(new)) = (&old.identity, &identity) {
+                restarted = new.peer_boot_id != old.peer_boot_id;
+                renewed = new.local_fingerprint != old.local_fingerprint
+                    || new.peer_cert.fingerprint() != old.peer_cert.fingerprint();
+            }
+            let silent = old.last_recv.elapsed() > self.timing.ws_preempt();
+            if !restarted && !renewed && !silent && outbound != is_initiator(self.id, dst) {
                 return false;
             }
-            debug!(
-                "Link to node {dst:X} already exists, replacing (is_initiator={is_initiator}, our id {:X}, dst {dst:X})",
-                self.id,
-            );
-            self.remove_link(dst);
+            if restarted {
+                is_new_neighbor = true;
+                self.received.remove(&dst);
+            }
+            let _ = old.stop.send(true);
         }
 
         let mesh = self.handle.clone();
-        self.link_send.insert(dst, send);
-        self.link_last_recv.insert(dst, Instant::now());
         let (stop, mut stop_rx) = watch::channel(false);
-        self.link_recv_stop.insert(dst, stop);
+        self.links.insert(
+            dst,
+            Link {
+                instance_id,
+                identity,
+                send,
+                stop,
+                last_recv: Instant::now(),
+            },
+        );
 
         tokio::task::spawn_local(async move {
             loop {
                 select! {
                     _ = stop_rx.changed() => break,
                     packet = recv.recv() => {
-                        let brk = matches!(&packet, Err(LinkError::Closed));
-                        let _ = mesh.handle_packet(dst, packet).await;
-                        if brk {
+                        let failed = packet.is_err();
+                        if mesh.handle_packet(dst, instance_id, packet).await.is_err() || failed {
                             break;
                         }
                     }
@@ -564,61 +617,92 @@ impl Mesh {
             }
         });
 
-        let _ = self.mesh_event_tx.send(MeshEvent::LinkUp(dst));
+        if is_new_neighbor {
+            let _ = self.mesh_event_tx.send(MeshEvent::LinkUp(dst));
+        }
         true
     }
 
     pub(crate) fn remove_link(&mut self, dst: NodeId) {
-        debug!("Removing link to node {dst:X}");
+        debug!("Removing link to node {dst:016x}");
+        let Some(link) = self.links.remove(&dst) else {
+            return;
+        };
         self.routes.retain(|_, &mut v| v != dst);
         self.received.remove(&dst);
-        self.link_send.remove(&dst);
-        self.link_last_recv.remove(&dst);
-        let ctrl = self.link_recv_stop.remove(&dst);
-        if let Some(ctrl) = ctrl {
-            let _ = ctrl.send(true);
-        }
+        let _ = link.stop.send(true);
         let _ = self.mesh_event_tx.send(MeshEvent::LinkDown(dst));
     }
 
     pub(crate) fn link_is_alive(&self, dst: NodeId) -> bool {
-        self.link_last_recv
+        self.links
             .get(&dst)
-            .is_some_and(|last| Instant::now().duration_since(*last) < self.link_idle_timeout)
+            .is_some_and(|link| link.last_recv.elapsed() < self.link_idle_timeout)
+    }
+
+    pub(crate) fn has_current_link(&self, dst: NodeId, fingerprint: Fingerprint) -> bool {
+        self.links.get(&dst).is_some_and(|link| {
+            link.identity
+                .as_ref()
+                .is_some_and(|peer| peer.local_fingerprint == fingerprint)
+        })
+    }
+
+    pub(crate) fn revalidate_links(&mut self, identities: IdentityStore) {
+        let local = identities.snapshot();
+        let invalid_local = local.verify_peer(&local.cert).is_err();
+        let invalid = self
+            .links
+            .iter()
+            .filter_map(|(&node, link)| {
+                let peer = link.identity.as_ref()?;
+                if invalid_local {
+                    return Some((
+                        node,
+                        anyhow::anyhow!("local certificate is no longer valid"),
+                    ));
+                }
+                local
+                    .verify_peer(&peer.peer_cert)
+                    .err()
+                    .map(|err| (node, err))
+            })
+            .collect::<Vec<_>>();
+        for (node, err) in invalid {
+            warn!("Closing control link to node {node:016x}: {err}");
+            self.remove_link(node);
+        }
     }
 
     // drop links that stopped receiving, a half-open one would keep rejecting
     // the peer's re-dials forever
     pub(crate) fn reap_stale_links(&mut self) {
         let stale: Vec<NodeId> = self
-            .link_send
+            .links
             .keys()
             .filter(|dst| !self.link_is_alive(**dst))
             .copied()
             .collect();
         for dst in stale {
-            warn!("Link to node {dst:X} is silent, removing");
+            warn!("Link to node {dst:016x} is silent, removing");
             self.remove_link(dst);
         }
     }
 
     pub(crate) fn get_link_ids(&self) -> Vec<NodeId> {
-        self.link_send.keys().cloned().collect()
+        self.links.keys().cloned().collect()
     }
 
     pub(crate) fn get_links(&self) -> Vec<LinkInfo> {
         let now = Instant::now();
         let idle_timeout_ms = self.link_idle_timeout.as_millis() as i64;
         let mut links = self
-            .link_send
-            .keys()
-            .map(|node| LinkInfo {
+            .links
+            .iter()
+            .map(|(node, link)| LinkInfo {
                 node: *node,
                 alive: self.link_is_alive(*node),
-                last_recv_ms: self
-                    .link_last_recv
-                    .get(node)
-                    .map_or(-1, |last| now.duration_since(*last).as_millis() as i64),
+                last_recv_ms: now.duration_since(link.last_recv).as_millis() as i64,
                 idle_timeout_ms,
             })
             .collect::<Vec<_>>();
@@ -628,7 +712,7 @@ impl Mesh {
 
     pub(crate) fn get_stats(&self) -> MeshStats {
         MeshStats {
-            links: self.link_send.len() as u64,
+            links: self.links.len() as u64,
             routes: self.routes.len() as u64,
             received: self.stats.received,
             sent: self.stats.sent,
@@ -649,16 +733,16 @@ impl Mesh {
             // skip routes to self
             return;
         }
-        if !self.link_send.contains_key(&next_hop) {
-            warn!("Cannot set route to node {dst:X}: next hop {next_hop:X} does not exist");
+        if !self.links.contains_key(&next_hop) {
+            warn!("Cannot set route to node {dst:016x}: next hop {next_hop:016x} does not exist");
             return;
         }
-        debug!("Setting route: {dst:X} via {next_hop:X}");
+        debug!("Setting route: {dst:016x} via {next_hop:016x}");
         self.routes.insert(dst, next_hop);
     }
 
     pub(crate) fn remove_route(&mut self, dst: NodeId) {
-        debug!("Removing route to node {dst:X}");
+        debug!("Removing route to node {dst:016x}");
         self.routes.remove(&dst);
     }
 
@@ -678,11 +762,34 @@ impl Mesh {
 
 impl Drop for Mesh {
     fn drop(&mut self) {
-        for stop in self.link_recv_stop.values() {
-            let _ = stop.send(true);
+        for link in self.links.values() {
+            let _ = link.stop.send(true);
         }
     }
 }
+
+#[cfg(test)]
+impl MeshHandle {
+    async fn add_link(
+        &self,
+        dst: NodeId,
+        send: Box<dyn LinkSend>,
+        recv: Box<dyn LinkRecv>,
+        is_initiator: bool,
+    ) -> Result<bool> {
+        self.add_authenticated_link(
+            next_link_instance_id(),
+            LinkAuthentication::Simulated(dst),
+            send,
+            recv,
+            is_initiator,
+        )
+        .await?
+    }
+}
+#[cfg(test)]
+pub(crate) use tests::connect;
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -784,7 +891,7 @@ mod tests {
         }
     }
 
-    async fn connect(a: &MeshHandle, b: &MeshHandle, a_id: NodeId, b_id: NodeId) {
+    pub(crate) async fn connect(a: &MeshHandle, b: &MeshHandle, a_id: NodeId, b_id: NodeId) {
         let (a_tx, b_rx) = mpsc::channel(64);
         let (b_tx, a_rx) = mpsc::channel(64);
         assert!(
@@ -937,6 +1044,153 @@ mod tests {
         routes
             .iter()
             .any(|route| route.dst == dst && route.from == from && route.selected)
+    }
+
+    #[tokio::test]
+    async fn replaced_receiver_exit_cannot_drop_the_new_link() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mesh = Mesh::new(1);
+                let old = next_link_instance_id();
+                let new = next_link_instance_id();
+                let mut channels = Vec::new();
+                // Different parity makes node 2 the preferred dialer.
+                for (instance, outbound) in [(old, true), (new, false)] {
+                    let (send, sink) = mpsc::channel(1);
+                    let (source, recv) = mpsc::channel(1);
+                    channels.push((source, sink));
+                    assert!(
+                        mesh.add_authenticated_link(
+                            instance,
+                            LinkAuthentication::Simulated(2),
+                            Box::new(ChannelSend(send)),
+                            Box::new(ChannelRecv(recv)),
+                            outbound,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap()
+                    );
+                }
+                mesh.handle_packet(2, old, Err(LinkError::Closed))
+                    .await
+                    .unwrap();
+                assert!(mesh.link_is_alive(2).await.unwrap());
+                mesh.handle_packet(2, new, Err(LinkError::Closed))
+                    .await
+                    .unwrap();
+                assert!(!mesh.link_is_alive(2).await.unwrap());
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn full_dispatch_queue_leaves_new_packets_unacked_and_retryable() -> Result<()> {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mesh = Mesh::new(1);
+                let mut queue = mesh.add_dispatchee(Box::new(is_test_payload)).await?;
+                let (send, mut acks) = mpsc::channel(4);
+                let (source, recv) = mpsc::channel(8);
+                mesh.add_link(
+                    2,
+                    Box::new(ChannelSend(send)),
+                    Box::new(ChannelRecv(recv)),
+                    true,
+                )
+                .await?;
+                let deliver = |payload| {
+                    source.send(Packet {
+                        src: 2,
+                        dst: 1,
+                        ttl: 16,
+                        payload,
+                    })
+                };
+                let reliable = |seq| PacketPayload::Reliable {
+                    seq,
+                    payload: Box::new(MeshTestPayload { value: seq as u32 }),
+                };
+                for _ in 1..queue.max_capacity() {
+                    deliver(PacketPayload::Payload(Box::new(MeshTestPayload {
+                        value: 0,
+                    })))
+                    .await?;
+                }
+                deliver(reliable(1)).await?;
+                deliver(reliable(2)).await?;
+                deliver(reliable(1)).await?;
+                for _ in 0..2 {
+                    let ack = tokio::time::timeout(Duration::from_secs(1), acks.recv())
+                        .await?
+                        .unwrap();
+                    assert!(matches!(ack.payload, PacketPayload::Ack { seq: 1 }));
+                }
+
+                while queue.try_recv().is_ok() {}
+                deliver(reliable(2)).await?;
+                let ack = tokio::time::timeout(Duration::from_secs(1), acks.recv())
+                    .await?
+                    .unwrap();
+                assert!(matches!(ack.payload, PacketPayload::Ack { seq: 2 }));
+                let packet = queue.try_recv()?;
+                let payload = packet.payload.as_payload().unwrap() as &dyn Any;
+                assert_eq!(payload.downcast_ref::<MeshTestPayload>().unwrap().value, 2);
+                Ok(())
+            })
+            .await
+    }
+
+    #[test]
+    fn reliable_packets_follow_the_selected_igp_route_over_a_direct_link() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let mesh = Mesh::new(1);
+            let (direct_tx, _direct_rx) = mpsc::channel(8);
+            let (relay_tx, mut relay_rx) = mpsc::channel(8);
+            let (_direct_return_tx, direct_return_rx) = mpsc::channel(8);
+            let (_relay_return_tx, relay_return_rx) = mpsc::channel(8);
+            let (direct, direct_sends) = counted_send(direct_tx);
+            let (relay, relay_sends) = counted_send(relay_tx);
+
+            assert!(
+                mesh.add_link(
+                    3,
+                    Box::new(direct),
+                    Box::new(ChannelRecv(direct_return_rx)),
+                    true,
+                )
+                .await
+                .unwrap()
+            );
+            assert!(
+                mesh.add_link(
+                    2,
+                    Box::new(relay),
+                    Box::new(ChannelRecv(relay_return_rx)),
+                    true,
+                )
+                .await
+                .unwrap()
+            );
+            mesh.set_route(3, 2).await.unwrap();
+
+            mesh.send_packet_reliable(3, Box::new(MeshTestPayload { value: 1 }))
+                .await
+                .unwrap();
+
+            let packet = tokio::time::timeout(Duration::from_secs(1), relay_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(packet.dst, 3);
+            assert_eq!(relay_sends.load(Ordering::SeqCst), 1);
+            assert_eq!(direct_sends.load(Ordering::SeqCst), 0);
+        });
     }
 
     fn no_route(routes: &[IgpRoute], dst: NodeId) -> bool {

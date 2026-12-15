@@ -4,9 +4,9 @@ use crate::mesh::packet::NodeId;
 
 #[derive(Debug, Error)]
 pub(crate) enum CryonetError {
-    #[error("No link to node {0:X}")]
+    #[error("No link to node {0:016x}")]
     NoSuchLink(NodeId),
-    #[error("Route to node {0:X} is unreachable")]
+    #[error("Route to node {0:016x} is unreachable")]
     Unreachable(NodeId),
     #[error("Channel closed")]
     ChannelClosed,

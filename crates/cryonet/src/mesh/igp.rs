@@ -21,7 +21,7 @@ use crate::mesh::{
     packet::{NodeId, Packet, Payload},
     seq::{Seq, SeqMetric},
 };
-use crate::utils::{Instant, Interval, interval, jitter_down};
+use crate::utils::{Instant, Interval, interval};
 
 pub(crate) struct Igp {
     handle: IgpHandle,
@@ -103,19 +103,18 @@ pub(crate) struct Route {
 
 #[sactor(pub(crate))]
 impl Igp {
-    pub(crate) async fn new(id: NodeId, mesh: MeshHandle) -> Result<IgpHandle> {
-        // RFC 8966 3.4.1 allows shortening the Hello interval at any time but
-        // increasing it only right before sending a Hello, and 3.7.1 requires
-        // each route to be advertised at least once per Update interval.
-        // Shortening keeps both upper bounds valid while still desynchronising
-        // independently started nodes.
+    pub(crate) async fn new(
+        id: NodeId,
+        mesh: MeshHandle,
+        timing: crate::config::Timing,
+    ) -> Result<IgpHandle> {
         Self::new_with_parameters(
-            jitter_down(Duration::from_secs(4), 0.2),
-            jitter_down(Duration::from_secs(16), 0.2),
-            Duration::from_secs(60),
-            Duration::from_secs(56),
-            Duration::from_secs(3 * 60),
-            Duration::from_secs(8),
+            timing.ws_hello,
+            timing.igp_dump(),
+            timing.ws_hello * 15,
+            timing.ws_hello * 14,
+            timing.ws_hello * 45,
+            timing.ws_hello * 2,
             64,
             1000,
             64,
@@ -256,7 +255,7 @@ impl Igp {
                 }
                 Entry::Vacant(vacant_entry) => {
                     vacant_entry.insert((distance, Instant::now() + self.source_timeout));
-                    warn!("Missing source for node {dst:X} during RouteDump, inserting");
+                    warn!("Missing source for node {dst:016x} during RouteDump, inserting");
                 }
             }
             updates.push((distance, route.dst));
@@ -324,12 +323,12 @@ impl Igp {
             IgpPayload::HelloReply { seq } => {
                 let time = Instant::now();
                 let Entry::Occupied(mut cost) = self.costs.entry(src) else {
-                    warn!("Received unexpected HelloReply from node {src:X}");
+                    warn!("Received unexpected HelloReply from node {src:016x}");
                     return Ok(());
                 };
                 let cost = cost.get_mut();
                 if cost.seq != *seq {
-                    debug!("Ignoring HelloReply with mismatched seq {seq:?} from node {src:X}");
+                    debug!("Ignoring HelloReply with mismatched seq {seq:?} from node {src:016x}");
                     return Ok(());
                 }
                 let rtt = time.duration_since(cost.start).as_millis() + 100;
@@ -404,11 +403,11 @@ impl Igp {
         ttl: u16,
     ) -> Result<()> {
         let Some(route) = find_route_for_request(&mut self.routes, dst, self.id) else {
-            debug!("No route to node {dst:X}, dropping SequenceRequest");
+            debug!("No route to node {dst:016x}, dropping SequenceRequest");
             return Ok(());
         };
         if route.metric.metric == u32::MAX {
-            debug!("Route to node {dst:X} is unreachable, dropping SequenceRequest");
+            debug!("Route to node {dst:016x} is unreachable, dropping SequenceRequest");
             return Ok(());
         }
         if seq <= route.metric.seq {
@@ -433,7 +432,7 @@ impl Igp {
             return Ok(());
         }
         if ttl == 0 {
-            debug!("SequenceRequest to node {dst:X} expired: TTL=0");
+            debug!("SequenceRequest to node {dst:016x} expired: TTL=0");
             return Ok(());
         }
         let source = self.sources.get(&dst).copied();
@@ -442,7 +441,7 @@ impl Igp {
             && seq <= existing_request.seq
             && Instant::now() < existing_request.expiry
         {
-            debug!("Suppressing duplicate SequenceRequest for node {dst:X} with seq {seq:?}");
+            debug!("Suppressing duplicate SequenceRequest for node {dst:016x} with seq {seq:?}");
             return Ok(());
         }
         self.requests.insert(
@@ -455,7 +454,7 @@ impl Igp {
         );
         let next_hop = best_forward_route(&self.routes, src, dst, source.map(|source| source.0));
         let Some(next_hop) = next_hop else {
-            debug!("No alternative route to node {dst:X}, dropping SequenceRequest");
+            debug!("No alternative route to node {dst:016x}, dropping SequenceRequest");
             return Ok(());
         };
         self.mesh
@@ -492,12 +491,8 @@ impl Igp {
                     // ignore
                     return Ok(false);
                 }
-                if let Some(source) = source
-                    && !metric.feasible(&source.0)
-                {
-                    // ignore
-                    return Ok(false);
-                }
+                // Retain alternatives for cost changes. Only feasible routes
+                // may be selected for forwarding.
                 entry.insert(Route {
                     metric,
                     computed_metric,
@@ -562,6 +557,7 @@ impl Igp {
             }
         };
         match event {
+            MeshEvent::PeerBoot(..) => {}
             MeshEvent::LinkUp(node_id) => {
                 self.hello_link(node_id).await?;
                 // A restarted peer keeps its old source FD here but has lost its
@@ -597,9 +593,9 @@ impl Igp {
 
     async fn select_route(&mut self) -> Result<()> {
         let now = Instant::now();
-        let mut routes: HashMap<NodeId, Vec<(&mut Route, &NodeId)>> = HashMap::new();
+        let mut routes: HashMap<NodeId, Vec<&mut Route>> = HashMap::new();
         let mut previous = HashMap::new();
-        for ((dst, neigh), route) in &mut self.routes {
+        for ((dst, _), route) in &mut self.routes {
             if route.selected {
                 previous.insert(
                     *dst,
@@ -610,19 +606,19 @@ impl Igp {
                 );
             }
             route.selected = false;
-            routes.entry(*dst).or_default().push((route, neigh));
+            routes.entry(*dst).or_default().push(route);
         }
 
         let mut pending_requests = Vec::new();
         for (dst, routes) in routes {
             let source = self.sources.get(&dst).copied();
-            let best = select_best_route(dst, routes, source.map(|source| source.0), self.id);
-
+            let (best, request) =
+                select_best_route(dst, routes, source.map(|source| source.0), self.id);
+            if let Some(seq) = request {
+                pending_requests.push((dst, seq));
+            }
             let Some(best) = best else {
                 self.mesh.remove_route(dst).await?;
-                if let Some(source) = source {
-                    pending_requests.push((dst, source.0.seq + Seq(1)));
-                }
                 continue;
             };
             best.selected = true;
@@ -669,7 +665,9 @@ impl Igp {
         let now = Instant::now();
         if !force && let Some(existing) = self.requests.get(&dst) {
             if seq <= existing.seq && now < existing.expiry {
-                debug!("Suppressing duplicate SequenceRequest for node {dst:X} with seq {seq:?}");
+                debug!(
+                    "Suppressing duplicate SequenceRequest for node {dst:016x} with seq {seq:?}"
+                );
                 return Ok(());
             }
             if existing.seq == seq && existing.retries >= MAX_SEQNO_REQUEST_RETRIES {
@@ -885,27 +883,43 @@ fn remaining_ms(now: Instant, instant: Instant) -> i64 {
     }
 }
 
-fn select_best_route<'a>(
+fn select_best_route(
     dst: NodeId,
-    routes: Vec<(&'a mut Route, &'a NodeId)>,
+    routes: Vec<&mut Route>,
     source: Option<SeqMetric>,
     self_id: NodeId,
-) -> Option<&'a mut Route> {
-    routes
+) -> (Option<&mut Route>, Option<Seq>) {
+    let cheapest = routes
+        .iter()
+        .filter(|route| {
+            source.is_some_and(|fd| route.metric.seq == fd.seq) && route.metric.metric != u32::MAX
+        })
+        .map(|route| route.computed_metric)
+        .min();
+    let best = routes
         .into_iter()
-        .filter(|(route, _)| {
-            // the local route is always selectable; it has no next-hop cost
+        .filter(|route| {
             if dst == self_id {
                 return route.metric.metric == 0 && route.computed_metric == 0;
             }
-            // feasibility uses the metric advertised by the neighbour, not our
-            // computed metric; retractions and dead next hops are not selectable
+            // Feasibility uses the advertised metric, selection the total cost.
             route.metric.metric != u32::MAX
                 && route.computed_metric != u32::MAX
-                && source.is_none_or(|source| route.metric.feasible(&source))
+                && source.is_none_or(|fd| route.metric.feasible(&fd))
         })
-        .min_by_key(|(route, _)| route.computed_metric)
-        .map(|(route, _)| route)
+        .min_by_key(|route| route.computed_metric);
+
+    // A degraded link may still be feasible while the old distance blocks
+    // a cheaper route. Ignore stale alternatives while a refresh propagates.
+    let request = source
+        .filter(|fd| {
+            best.as_ref().is_none_or(|route| {
+                route.metric.seq == fd.seq
+                    && cheapest.is_some_and(|cost| cost < route.computed_metric)
+            })
+        })
+        .map(|fd| fd.seq + Seq(1));
+    (best, request)
 }
 
 fn should_advertise(
@@ -968,6 +982,23 @@ fn generate_retraction(dst: NodeId) -> Box<dyn Payload> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn igp_updates_preserve_full_width_node_ids() {
+        let payload = IgpPayload::Updates(vec![(
+            SeqMetric {
+                seq: Seq(3),
+                metric: 4,
+            },
+            0xada8_8fa5_b33e_4e2c,
+        )]);
+        let encoded = rmp_serde::to_vec_named(&payload).unwrap();
+        let decoded: IgpPayload = rmp_serde::from_slice(&encoded).unwrap();
+        let IgpPayload::Updates(updates) = decoded else {
+            panic!("expected updates");
+        };
+        assert_eq!(updates[0].1, 0xada8_8fa5_b33e_4e2c);
+    }
+
     fn route(dst: NodeId, from: NodeId, seq: u16, metric: u32, computed: u32) -> Route {
         Route {
             metric: SeqMetric {
@@ -998,13 +1029,11 @@ mod tests {
     fn best_route_ignores_seqno() {
         let mut low = route(1, 2, 5, 90, 500);
         let mut high = route(1, 3, 6, 1000, 600);
-        let n2 = 2;
-        let n3 = 3;
         let source = SeqMetric {
             seq: Seq(5),
             metric: 100,
         };
-        let best = select_best_route(1, vec![(&mut high, &n3), (&mut low, &n2)], Some(source), 9);
+        let (best, _) = select_best_route(1, vec![&mut high, &mut low], Some(source), 9);
         assert_eq!(best.unwrap().from, 2);
     }
 
@@ -1014,22 +1043,13 @@ mod tests {
         let mut dead = route(1, 3, 6, 1000, u32::MAX);
         let mut retracted = route(1, 4, 6, u32::MAX, 50);
         let mut feasible = route(1, 5, 5, 10, 500);
-        let n2 = 2;
-        let n3 = 3;
-        let n4 = 4;
-        let n5 = 5;
         let source = SeqMetric {
             seq: Seq(5),
             metric: 100,
         };
-        let best = select_best_route(
+        let (best, _) = select_best_route(
             1,
-            vec![
-                (&mut infeasible, &n2),
-                (&mut dead, &n3),
-                (&mut retracted, &n4),
-                (&mut feasible, &n5),
-            ],
+            vec![&mut infeasible, &mut dead, &mut retracted, &mut feasible],
             Some(source),
             9,
         );
@@ -1037,22 +1057,40 @@ mod tests {
     }
 
     #[test]
+    fn degraded_direct_link_keeps_forwarding_until_the_cheaper_relay_is_feasible() {
+        let mut direct = route(1, 1, 5, 0, 260);
+        let mut relay = route(1, 2, 5, 100, 200);
+        let source = SeqMetric {
+            seq: Seq(5),
+            metric: 100,
+        };
+        let (best, request) = select_best_route(1, vec![&mut direct, &mut relay], Some(source), 9);
+        assert_eq!(best.unwrap().from, 1);
+        assert_eq!(request, Some(Seq(6)));
+
+        direct.metric.seq = Seq(6);
+        let (best, request) = select_best_route(1, vec![&mut direct, &mut relay], Some(source), 9);
+        let refreshed = route_distance(best.unwrap());
+        assert_eq!(request, None);
+
+        relay.metric.seq = Seq(6);
+        let (best, request) =
+            select_best_route(1, vec![&mut direct, &mut relay], Some(refreshed), 9);
+        assert_eq!(best.unwrap().from, 2);
+        assert_eq!(request, None);
+    }
+
+    #[test]
     fn best_route_keeps_local_route() {
         let self_id = 7;
         let mut local = route(self_id, self_id, 3, 0, 0);
         let mut via = route(self_id, 2, 0, 0, 10);
-        let n_local = self_id;
-        let n_via = 2;
         let source = SeqMetric {
             seq: Seq(10),
             metric: 100,
         };
-        let best = select_best_route(
-            self_id,
-            vec![(&mut via, &n_via), (&mut local, &n_local)],
-            Some(source),
-            self_id,
-        );
+        let (best, _) =
+            select_best_route(self_id, vec![&mut via, &mut local], Some(source), self_id);
         assert_eq!(best.unwrap().from, self_id);
     }
 
@@ -1064,9 +1102,7 @@ mod tests {
         };
         let mut a = route(1, 2, 5, 100, 100);
         let mut b = route(1, 3, 5, 200, 50);
-        let n2 = 2;
-        let n3 = 3;
-        let best = select_best_route(1, vec![(&mut a, &n2), (&mut b, &n3)], Some(source), 9);
+        let (best, _) = select_best_route(1, vec![&mut a, &mut b], Some(source), 9);
         assert!(best.is_none());
     }
 
