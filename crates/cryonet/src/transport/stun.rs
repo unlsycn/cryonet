@@ -44,6 +44,16 @@ pub(crate) fn binding_request(txid: [u8; 12]) -> Result<Vec<u8>> {
     encode(with_fingerprint(message)?)
 }
 
+pub(crate) fn binding_response(txid: [u8; 12], source: SocketAddr) -> Result<Vec<u8>> {
+    let mut message = Message::<Attribute>::new(
+        MessageClass::SuccessResponse,
+        BINDING,
+        TransactionId::new(txid),
+    );
+    message.add_attribute(Attribute::from(XorMappedAddress::new(source)));
+    encode(with_fingerprint(message)?)
+}
+
 pub(crate) fn probe_request(txid: [u8; 12], username: &str, password: &str) -> Result<Vec<u8>> {
     let mut message =
         Message::<Attribute>::new(MessageClass::Request, BINDING, TransactionId::new(txid));
@@ -70,7 +80,10 @@ pub(crate) fn probe_response(
 }
 
 pub(crate) fn peek(data: &[u8]) -> Option<(MessageClass, [u8; 12])> {
-    if !is_stun(data) {
+    if !is_stun(data)
+        || !data.len().is_multiple_of(4)
+        || usize::from(u16::from_be_bytes([data[2], data[3]])) + 20 != data.len()
+    {
         return None;
     }
     let msg_type = u16::from_be_bytes([data[0], data[1]]);

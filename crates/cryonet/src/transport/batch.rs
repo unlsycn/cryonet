@@ -3,12 +3,17 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
 };
 
+use bytes::Bytes;
 use tokio::{io::Interest, net::UdpSocket};
+
+pub(super) const BATCH_SIZE: usize = 64;
 
 pub(crate) struct RecvSlot {
     pub(crate) buf: Vec<u8>,
     pub(crate) len: usize,
     pub(crate) addr: SocketAddr,
+    #[cfg(target_os = "linux")]
+    source: libc::sockaddr_storage,
 }
 
 impl RecvSlot {
@@ -17,6 +22,9 @@ impl RecvSlot {
             buf: vec![0u8; size],
             len: 0,
             addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            #[cfg(target_os = "linux")]
+            // SAFETY: sockaddr_storage is plain storage for a kernel-written address.
+            source: unsafe { std::mem::zeroed() },
         }
     }
 }
@@ -24,52 +32,37 @@ impl RecvSlot {
 #[cfg(target_os = "linux")]
 pub(crate) async fn send_mmsg(
     socket: &UdpSocket,
-    messages: &[(SocketAddr, &[u8])],
+    remote: SocketAddr,
+    packets: &[Bytes],
 ) -> io::Result<usize> {
-    if messages.is_empty() {
-        return Ok(0);
-    }
-    if messages
-        .iter()
-        .any(|(addr, _)| !matches!(addr, SocketAddr::V4(_)))
-    {
-        return send_fallback(socket, messages).await;
-    }
+    use std::mem::MaybeUninit;
 
-    loop {
-        socket.writable().await?;
-        let mut addrs = Vec::with_capacity(messages.len());
-        for (addr, _) in messages {
-            let SocketAddr::V4(addr) = addr else {
-                unreachable!()
-            };
-            addrs.push(sockaddr(*addr));
-        }
-        let mut iovecs = messages
-            .iter()
-            .map(|(_, data)| libc::iovec {
-                iov_base: data.as_ptr() as *mut _,
-                iov_len: data.len(),
-            })
-            .collect::<Vec<_>>();
-        let mut msgs = addrs
-            .iter_mut()
-            .zip(iovecs.iter_mut())
-            .map(|(addr, iov)| {
-                let mut msg: libc::mmsghdr = unsafe { std::mem::zeroed() };
-                msg.msg_hdr.msg_name = addr as *mut _ as *mut _;
-                msg.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as _;
-                msg.msg_hdr.msg_iov = iov as *mut _;
-                msg.msg_hdr.msg_iovlen = 1;
-                msg
-            })
-            .collect::<Vec<_>>();
-        let result = socket.try_io(Interest::WRITABLE, || {
+    let packets = &packets[..packets.len().min(BATCH_SIZE)];
+    let addr = socket2::SockAddr::from(remote);
+    socket
+        .async_io(Interest::WRITABLE, || {
+            // Only initialize the prefix we send. Keep all raw pointers local
+            // to this synchronous syscall, including on WouldBlock retries.
+            let mut msgs = [MaybeUninit::<libc::mmsghdr>::uninit(); BATCH_SIZE];
+            let mut iovecs = [MaybeUninit::uninit(); BATCH_SIZE];
+            for ((msg, iov), data) in msgs.iter_mut().zip(&mut iovecs).zip(packets) {
+                // SAFETY: a zeroed msghdr has no ancillary data or flags.
+                let header = &mut msg.write(unsafe { std::mem::zeroed() }).msg_hdr;
+                header.msg_name = addr.as_ptr().cast_mut().cast();
+                header.msg_namelen = addr.len();
+                header.msg_iov = iov.write(libc::iovec {
+                    iov_base: data.as_ptr().cast_mut().cast(),
+                    iov_len: data.len(),
+                });
+                header.msg_iovlen = 1;
+            }
+            // SAFETY: each initialized header points to live read-only packet
+            // data and the same destination. Only the headers are written back.
             let n = unsafe {
                 libc::sendmmsg(
                     socket.as_raw_fd(),
-                    msgs.as_mut_ptr(),
-                    msgs.len() as libc::c_uint,
+                    msgs.as_mut_ptr().cast(),
+                    packets.len() as _,
                     0,
                 )
             };
@@ -78,30 +71,20 @@ pub(crate) async fn send_mmsg(
             } else {
                 Ok(n as usize)
             }
-        });
-        match result {
-            Ok(n) => return Ok(n),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(err) => return Err(err),
-        }
-    }
+        })
+        .await
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) async fn send_mmsg(
     socket: &UdpSocket,
-    messages: &[(SocketAddr, &[u8])],
+    remote: SocketAddr,
+    packets: &[Bytes],
 ) -> io::Result<usize> {
-    send_fallback(socket, messages).await
-}
-
-async fn send_fallback(socket: &UdpSocket, messages: &[(SocketAddr, &[u8])]) -> io::Result<usize> {
-    let mut sent = 0;
-    for (addr, data) in messages {
-        socket.send_to(data, *addr).await?;
-        sent += 1;
+    for packet in packets {
+        socket.send_to(packet, remote).await?;
     }
-    Ok(sent)
+    Ok(packets.len())
 }
 
 #[cfg(target_os = "linux")]
@@ -109,58 +92,42 @@ pub(crate) async fn recv_mmsg(socket: &UdpSocket, slots: &mut [RecvSlot]) -> io:
     if slots.is_empty() {
         return Ok(0);
     }
-    loop {
-        socket.readable().await?;
-        let mut addrs = vec![unsafe { std::mem::zeroed::<libc::sockaddr_storage>() }; slots.len()];
-        let mut iovecs = slots
-            .iter_mut()
-            .map(|slot| libc::iovec {
-                iov_base: slot.buf.as_mut_ptr() as *mut _,
-                iov_len: slot.buf.len(),
-            })
-            .collect::<Vec<_>>();
-        let mut msgs = addrs
-            .iter_mut()
-            .zip(iovecs.iter_mut())
-            .map(|(addr, iov)| {
-                let mut msg: libc::mmsghdr = unsafe { std::mem::zeroed() };
-                msg.msg_hdr.msg_name = addr as *mut _ as *mut _;
-                msg.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
-                msg.msg_hdr.msg_iov = iov as *mut _;
+    let count = slots.len().min(BATCH_SIZE);
+    socket
+        .async_io(Interest::READABLE, || {
+            // SAFETY: zeroed headers have null pointers and zero lengths.
+            let mut msgs: [libc::mmsghdr; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            let mut iovecs = [std::mem::MaybeUninit::uninit(); BATCH_SIZE];
+            for ((msg, iov), slot) in msgs.iter_mut().zip(&mut iovecs).zip(slots.iter_mut()) {
+                msg.msg_hdr.msg_name = std::ptr::from_mut(&mut slot.source).cast();
+                msg.msg_hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
+                msg.msg_hdr.msg_iov = iov.write(libc::iovec {
+                    iov_base: slot.buf.as_mut_ptr().cast(),
+                    iov_len: slot.buf.len(),
+                });
                 msg.msg_hdr.msg_iovlen = 1;
-                msg
-            })
-            .collect::<Vec<_>>();
-        let result = socket.try_io(Interest::READABLE, || {
+            }
+            // SAFETY: each of the first count headers points to distinct live
+            // storage for its payload and source address until the call returns.
             let n = unsafe {
                 libc::recvmmsg(
                     socket.as_raw_fd(),
                     msgs.as_mut_ptr(),
-                    msgs.len() as libc::c_uint,
+                    count as _,
                     libc::MSG_DONTWAIT as _,
                     std::ptr::null_mut(),
                 )
             };
             if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
+                return Err(io::Error::last_os_error());
             }
-        });
-        match result {
-            Ok(0) => continue,
-            Ok(n) => {
-                for i in 0..n {
-                    let msg = &msgs[i];
-                    slots[i].len = msg.msg_len as usize;
-                    slots[i].addr = sockaddr_to_std(&addrs[i]);
-                }
-                return Ok(n);
+            for (slot, msg) in slots.iter_mut().zip(&msgs[..n as usize]) {
+                slot.len = msg.msg_len as usize;
+                slot.addr = sockaddr_to_std(&slot.source);
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(err) => return Err(err),
-        }
-    }
+            Ok(n as usize)
+        })
+        .await
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -172,15 +139,6 @@ pub(crate) async fn recv_mmsg(socket: &UdpSocket, slots: &mut [RecvSlot]) -> io:
     slot.len = len;
     slot.addr = addr;
     Ok(1)
-}
-
-#[cfg(target_os = "linux")]
-fn sockaddr(addr: SocketAddrV4) -> libc::sockaddr_in {
-    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sa.sin_family = libc::AF_INET as _;
-    sa.sin_port = addr.port().to_be();
-    sa.sin_addr.s_addr = u32::from_ne_bytes(addr.ip().octets());
-    sa
 }
 
 #[cfg(target_os = "linux")]
