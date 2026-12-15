@@ -1,47 +1,45 @@
 use std::{
     any::Any,
-    collections::{HashMap, HashSet},
-    net::IpAddr,
-    rc::Rc,
-    sync::{Arc, Weak},
+    collections::{BTreeMap, HashMap},
+    ops::Bound::{Excluded, Unbounded},
+    sync::Arc,
     time::Duration,
 };
 
 use anyhow::Result;
-use cryonet_uapi::{NodeInfo, RegistryStats};
+use cryonet_cert::Certificate;
+use cryonet_uapi::{NodeInfo, NodeName, NodePage, RegistryStats};
 use sactor::sactor;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{
-    Mutex,
+    Notify,
     broadcast::{self, error::RecvError},
-    mpsc,
+    mpsc, watch,
 };
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 use crate::{
-    fullmesh::{IpEntry, IpMap, NotifyFn, tun::TunManager},
+    config::Timing,
+    connection::{Identity, IdentityStore},
     mesh::{
         MeshEvent, MeshHandle,
-        packet::{NodeId, Packet, Payload},
+        packet::{NodeId, Packet, PacketPayload, Payload},
     },
-    utils::{Instant, Interval, delayed_interval, jitter, random_below},
+    utils::{Instant, Interval, delayed_interval, random_below},
 };
 
-fn claim_wins(current: &IpEntry, node: NodeId, claim: u64) -> bool {
-    claim > current.claim || (claim == current.claim && node < current.node)
-}
+const MAX_GOSSIP_PAYLOAD: usize = 32 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Node {
-    pub(crate) name: String,
-    pub(crate) ips: Vec<IpAddr>,
-    pub(crate) claim: u64,
-}
+// Five nodes with 255 full-width IPv6 CIDRs each fit in a 60 KiB JSON datagram.
+const NODE_PAGE_SIZE: usize = 5;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct GossipEntry(NodeId, #[serde(with = "serde_bytes")] Vec<u8>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum RegistryPayload {
     Gossip {
-        entries: Vec<(NodeId, Node)>,
+        entries: Arc<Vec<GossipEntry>>,
         hops: u8,
     },
 }
@@ -49,32 +47,94 @@ enum RegistryPayload {
 #[typetag::serde]
 impl Payload for RegistryPayload {}
 
+// Reserve the widest reliable envelope even for best-effort gossip.
+fn encode_gossip(entries: Arc<Vec<GossipEntry>>, hops: u8) -> Result<Vec<u8>> {
+    Ok(rmp_serde::to_vec_named(&Packet {
+        src: NodeId::MAX,
+        dst: NodeId::MAX,
+        ttl: u8::MAX,
+        payload: PacketPayload::Reliable {
+            seq: u64::MAX,
+            payload: Box::new(RegistryPayload::Gossip { entries, hops }),
+        },
+    })?)
+}
+
+fn gossip_chunks(
+    entries: impl IntoIterator<Item = GossipEntry>,
+    hops: u8,
+) -> Result<Vec<RegistryPayload>> {
+    let capacity = MAX_GOSSIP_PAYLOAD - encode_gossip(Arc::default(), hops)?.len();
+    let mut chunks = Vec::new();
+    let mut chunk = Vec::new();
+    let mut used = 0;
+    let mut scratch = Vec::new();
+    for entry in entries {
+        scratch.clear();
+        rmp_serde::encode::write_named(&mut scratch, &entry)?;
+        let cost = scratch.len();
+        anyhow::ensure!(cost <= capacity, "gossip entry exceeds packet budget");
+        // At 16 entries, array16 adds two bytes over the empty array header
+        // already included in the envelope. Array32 cannot fit in 32 KiB.
+        let header_extra = if chunk.len() >= 15 { 2 } else { 0 };
+        if used + cost + header_extra > capacity {
+            chunks.push(RegistryPayload::Gossip {
+                entries: Arc::new(std::mem::take(&mut chunk)),
+                hops,
+            });
+            used = 0;
+        }
+        chunk.push(entry);
+        used += cost;
+    }
+    if !chunk.is_empty() {
+        chunks.push(RegistryPayload::Gossip {
+            entries: Arc::new(chunk),
+            hops,
+        });
+    }
+    Ok(chunks)
+}
+
+type Nodes = BTreeMap<NodeId, (Certificate, Instant)>;
+
+fn node_page(nodes: &Nodes, after: Option<NodeId>) -> NodePage {
+    let now = Instant::now();
+    let mut entries = nodes.range((after.map_or(Unbounded, Excluded), Unbounded));
+    let nodes = entries
+        .by_ref()
+        .take(NODE_PAGE_SIZE)
+        .map(|(&id, (cert, seen))| NodeInfo {
+            id,
+            name: cert.name().to_owned(),
+            routes: cert.routes().iter().map(ToString::to_string).collect(),
+            last_seen_ms: now.duration_since(*seen).as_millis() as i64,
+        })
+        .collect::<Vec<_>>();
+    let next = entries.next().and(nodes.last()).map(|node| node.id);
+    NodePage { nodes, next }
+}
+
 pub(crate) struct Registry {
     handle: RegistryHandle,
 
     id: NodeId,
-    name: String,
     mesh: MeshHandle,
-    dm: Rc<Mutex<TunManager>>,
 
     packet_rx: mpsc::Receiver<Packet>,
     gossip_ticker: Interval,
-    ip_ticker: Interval,
-    sync_ticker: Interval,
-    last_node: Option<Node>,
+    identity_updates: watch::Receiver<Arc<Identity>>,
+    protection: Duration,
     mesh_event_rx: broadcast::Receiver<MeshEvent>,
     node_timeout: Duration,
+    identities: IdentityStore,
 
     fanout: usize,
-    gossip_batch: usize,
     gossip_hops: u8,
 
-    nodes: HashMap<NodeId, (Node, Instant)>,
-    ips: Arc<Mutex<IpMap>>,
-    claim: u64,
-    last_ips: Option<Vec<IpAddr>>,
-    conflicts: HashSet<(IpAddr, NodeId)>,
-    notifiers: Vec<Weak<NotifyFn>>,
+    nodes: Nodes,
+    active_peers: HashMap<NodeId, Instant>,
+    changed: Arc<Notify>,
 }
 
 #[sactor(pub(crate))]
@@ -82,32 +142,10 @@ impl Registry {
     pub(crate) async fn new(
         id: NodeId,
         mesh: MeshHandle,
-        dm: Rc<Mutex<TunManager>>,
-        name: String,
-        ips: Arc<Mutex<IpMap>>,
+        identities: IdentityStore,
+        timing: Timing,
     ) -> Result<RegistryHandle> {
-        Self::new_with_parameters(
-            id,
-            mesh,
-            dm,
-            name,
-            jitter(Duration::from_secs(5), 0.1),
-            Duration::from_secs(120),
-            ips,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn new_with_parameters(
-        id: NodeId,
-        mesh: MeshHandle,
-        dm: Rc<Mutex<TunManager>>,
-        name: String,
-        gossip_interval: Duration,
-        node_timeout: Duration,
-        ips: Arc<Mutex<IpMap>>,
-    ) -> Result<RegistryHandle> {
+        let gossip_interval = timing.handshake;
         let packet_rx = mesh
             .add_dispatchee(Box::new(|packet| {
                 packet
@@ -120,25 +158,19 @@ impl Registry {
         let (future, registry) = Registry::run(move |handle| Registry {
             handle,
             id,
-            name,
             mesh,
-            dm,
             packet_rx,
             gossip_ticker: delayed_interval(gossip_interval),
-            ip_ticker: delayed_interval(Duration::from_secs(1)),
-            sync_ticker: delayed_interval(jitter(gossip_interval * 6, 0.1)),
-            last_node: None,
+            identity_updates: identities.subscribe(),
             mesh_event_rx,
-            node_timeout,
+            node_timeout: gossip_interval * 24,
+            protection: timing.registry_protection(),
+            identities,
             fanout: 4,
-            gossip_batch: 64,
             gossip_hops: 6,
-            nodes: HashMap::new(),
-            ips,
-            claim: 0,
-            last_ips: None,
-            conflicts: HashSet::new(),
-            notifiers: Vec::new(),
+            nodes: Nodes::new(),
+            active_peers: HashMap::new(),
+            changed: Arc::default(),
         });
         tokio::task::spawn_local(future);
         Ok(registry)
@@ -150,8 +182,7 @@ impl Registry {
             selection!(self.packet_rx.recv().await, handle_packet, it => it),
             selection!(self.mesh_event_rx.recv().await, handle_mesh_event, it => it),
             selection!(self.gossip_ticker.tick().await, gossip_tick),
-            selection!(self.ip_ticker.tick().await, ip_tick),
-            selection!(self.sync_ticker.tick().await, sync_tick),
+            selection!(self.identity_updates.changed().await.ok(), gossip_tick),
         ]
     }
 
@@ -162,105 +193,49 @@ impl Registry {
             return Ok(());
         };
         let src = packet.src;
-        let payload = packet
-            .payload
-            .as_payload()
-            .and_then(|payload| (payload as &dyn Any).downcast_ref::<RegistryPayload>())
-            .unwrap();
-        match payload {
-            RegistryPayload::Gossip { entries, hops } => {
-                self.apply_gossip(src, entries, *hops).await?;
-            }
+        let RegistryPayload::Gossip { entries, hops } = packet.payload.into_payload().unwrap();
+        if encode_gossip(entries.clone(), hops)?.len() > MAX_GOSSIP_PAYLOAD {
+            debug!("Ignoring oversized registry gossip from {src:016x}");
+            return Ok(());
         }
-        Ok(())
+        self.apply_gossip(src, Arc::unwrap_or_clone(entries), hops)
+            .await
     }
 
     #[skip]
     async fn apply_gossip(
         &mut self,
         src: NodeId,
-        entries: &[(NodeId, Node)],
+        entries: Vec<GossipEntry>,
         hops: u8,
     ) -> Result<()> {
         let now = Instant::now();
         let mut changed = Vec::new();
-        {
-            let mut ips = self.ips.lock().await;
-            for (id, node) in entries {
-                self.claim = self.claim.max(node.claim);
-                if *id == self.id {
-                    continue;
-                }
-                if let Some((known, _)) = self.nodes.get(id)
-                    && node.claim < known.claim
-                {
-                    debug!(
-                        "Ignoring stale registry entry for {id:X}: claim {} < {}",
-                        node.claim, known.claim
-                    );
-                    continue;
-                }
-                let is_changed = self.nodes.get(id).is_none_or(|(known, _)| known != node);
-                let last_seen = if is_changed || hops > 0 {
-                    now
-                } else {
-                    self.nodes.get(id).map_or(now, |(_, last_seen)| *last_seen)
-                };
-                let previous = self.nodes.insert(*id, (node.clone(), last_seen));
-                if let Some((previous, _)) = previous {
-                    for ip in &previous.ips {
-                        if !node.ips.contains(ip)
-                            && ips.get(ip).is_some_and(|entry| entry.node == *id)
-                        {
-                            ips.remove(ip);
-                        }
-                    }
-                }
-                for ip in &node.ips {
-                    let claim = node.claim;
-                    if let Some(current) = ips.get(ip).copied()
-                        && !claim_wins(&current, *id, claim)
-                    {
-                        if current.node != *id && self.conflicts.insert((*ip, *id)) {
-                            warn!(
-                                "Ignoring claim for {ip} from {id:X}: owned by {:X} (claim {}, ours {claim})",
-                                current.node, current.claim
-                            );
-                        }
-                        if current.node == *id
-                            && current.claim == claim
-                            && hops > 0
-                            && let Some(current) = ips.get_mut(ip)
-                        {
-                            current.seen = now;
-                        }
-                        continue;
-                    }
-                    let previous = ips.insert(
-                        *ip,
-                        IpEntry {
-                            node: *id,
-                            claim,
-                            seen: now,
-                        },
-                    );
-                    if let Some(previous) = previous
-                        && previous.node != *id
-                    {
-                        warn!(
-                            "{ip} moved from {:X} to {id:X} (claim {claim})",
-                            previous.node
-                        );
-                    }
-                    self.conflicts.remove(&(*ip, *id));
-                }
-                if is_changed {
-                    changed.push((*id, node.clone()));
-                }
+        let identity = self.identities.snapshot();
+        for GossipEntry(id, bytes) in entries {
+            if id == self.id {
+                continue;
             }
+            let Ok(cert) = identity.verify_peer_bytes(&bytes) else {
+                continue;
+            };
+            if cert.node_id() != id {
+                continue;
+            }
+            if self
+                .nodes
+                .get(&id)
+                .is_none_or(|(known, _)| known.fingerprint() != cert.fingerprint())
+            {
+                changed.push(GossipEntry(id, bytes));
+            } else if hops == 0 && id != src {
+                // A cached copy in a seed says nothing about when its owner was last seen.
+                continue;
+            }
+            self.nodes.insert(id, (cert, now));
         }
         if !changed.is_empty() {
-            self.notify().await;
+            self.changed.notify_one();
             if hops > 0 {
                 self.send_gossip(changed, hops - 1, Some(src)).await?;
             }
@@ -270,44 +245,20 @@ impl Registry {
 
     #[no_reply]
     async fn gossip_tick(&mut self) -> Result<()> {
-        self.gc().await?;
-        let node = self.refresh_local_node().await?;
-        self.last_node = Some(node.clone());
-        self.send_gossip(vec![(self.id, node)], self.gossip_hops, None)
-            .await?;
-        Ok(())
-    }
-
-    #[no_reply]
-    async fn ip_tick(&mut self) -> Result<()> {
-        let node = self.refresh_local_node().await?;
-        if self.last_node.as_ref() == Some(&node) {
-            return Ok(());
+        let now = Instant::now();
+        let identity = self.identities.snapshot();
+        self.active_peers
+            .retain(|_, seen| now.duration_since(*seen) < self.protection);
+        let previous = self.nodes.len();
+        self.nodes.retain(|id, (cert, seen)| {
+            (self.active_peers.contains_key(id) || now.duration_since(*seen) < self.node_timeout)
+                && identity.verify_peer(cert).is_ok()
+        });
+        if self.nodes.len() != previous {
+            self.changed.notify_one();
         }
-        self.last_node = Some(node.clone());
-        self.send_gossip(vec![(self.id, node)], self.gossip_hops, None)
-            .await?;
-        Ok(())
-    }
-
-    #[no_reply]
-    async fn sync_tick(&mut self) -> Result<()> {
-        let peers = self
-            .mesh
-            .get_routes()
-            .await?
-            .into_keys()
-            .filter(|id| *id != self.id)
-            .collect::<Vec<_>>();
-        let Some(dst) = peers.get(random_below(peers.len())).copied() else {
-            return Ok(());
-        };
-        if let Err(err) = self.send_seed(dst).await {
-            debug!("Failed to sync registry with {dst:X}: {err:?}");
-        } else {
-            debug!("Synced registry with {dst:X}");
-        }
-        Ok(())
+        self.send_gossip(vec![self.local_entry()], self.gossip_hops, None)
+            .await
     }
 
     #[no_reply]
@@ -316,8 +267,7 @@ impl Registry {
             Ok(event) => event,
             Err(RecvError::Lagged(_)) => {
                 // Push our own record again; the next gossip rounds repair the rest.
-                let node = self.refresh_local_node().await?;
-                self.send_gossip(vec![(self.id, node)], self.gossip_hops, None)
+                self.send_gossip(vec![self.local_entry()], self.gossip_hops, None)
                     .await?;
                 return Ok(());
             }
@@ -329,96 +279,27 @@ impl Registry {
         if let MeshEvent::LinkUp(dst) = event
             && let Err(err) = self.send_seed(dst).await
         {
-            error!("Failed to seed registry to {dst:X}: {err:?}");
+            error!("Failed to seed registry to {dst:016x}: {err:?}");
         }
         Ok(())
     }
 
     #[skip]
-    async fn device_ips(&self) -> Result<Vec<IpAddr>> {
-        let mut ips = self.dm.lock().await.ips().await?;
-        ips.sort();
-        ips.dedup();
-        Ok(ips)
-    }
-
-    #[skip]
-    async fn refresh_local_node(&mut self) -> Result<Node> {
-        let ips = self.device_ips().await?;
-        let changed = self.last_ips.as_ref() != Some(&ips);
-        let observed = {
-            let ips_map = self.ips.lock().await;
-            ips_map
-                .iter()
-                .filter(|(ip, _)| ips.contains(ip))
-                .map(|(_, entry)| entry.claim)
-                .max()
-                .unwrap_or(0)
-        };
-        if changed {
-            self.last_ips = Some(ips.clone());
-        }
-        if changed || self.claim <= observed {
-            self.claim = self.claim.max(observed).saturating_add(1);
-        }
-        Ok(Node {
-            name: self.name.clone(),
-            ips,
-            claim: self.claim,
-        })
-    }
-
-    #[skip]
-    async fn notify(&mut self) {
-        for notify in &self.notifiers {
-            if let Some(notify) = notify.upgrade() {
-                tokio::task::spawn_local(async move {
-                    if let Err(err) = notify().await {
-                        error!("Failed to notify registry change: {err:?}");
-                    }
-                });
-            }
-        }
-        self.notifiers.retain(|notify| notify.strong_count() > 0);
-    }
-
-    #[skip]
-    async fn gc(&mut self) -> Result<()> {
-        let routes = self.mesh.get_routes().await?;
-        let now = Instant::now();
-        self.nodes.retain(|id, (_, last_seen)| {
-            routes.contains_key(id) || now.duration_since(*last_seen) < self.node_timeout
-        });
-        let live: HashSet<NodeId> = self.nodes.keys().copied().collect();
-        let mut ips = self.ips.lock().await;
-        ips.retain(|_, entry| {
-            live.contains(&entry.node) || now.duration_since(entry.seen) < self.node_timeout
-        });
-        self.conflicts.retain(|(ip, _)| ips.contains_key(ip));
-        Ok(())
+    fn local_entry(&self) -> GossipEntry {
+        GossipEntry(self.id, self.identities.snapshot().cert.as_bytes().to_vec())
     }
 
     #[skip]
     async fn send_seed(&mut self, dst: NodeId) -> Result<()> {
-        let local = self.refresh_local_node().await?;
         let routes = self.mesh.get_routes().await?;
-        let mut entries = self
+        let entries = self
             .nodes
             .iter()
             .filter(|(id, _)| **id != dst && routes.contains_key(*id))
-            .map(|(id, (node, _))| (*id, node.clone()))
-            .collect::<Vec<_>>();
-        entries.push((self.id, local));
-        for chunk in entries.chunks(self.gossip_batch) {
-            self.mesh
-                .send_packet_reliable(
-                    dst,
-                    Box::new(RegistryPayload::Gossip {
-                        entries: chunk.to_vec(),
-                        hops: 0,
-                    }),
-                )
-                .await?;
+            .map(|(id, (cert, _))| GossipEntry(*id, cert.as_bytes().to_vec()))
+            .chain([self.local_entry()]);
+        for chunk in gossip_chunks(entries, 0)? {
+            self.mesh.send_packet_reliable(dst, Box::new(chunk)).await?;
         }
         Ok(())
     }
@@ -426,7 +307,7 @@ impl Registry {
     #[skip]
     async fn send_gossip(
         &self,
-        entries: Vec<(NodeId, Node)>,
+        entries: Vec<GossipEntry>,
         hops: u8,
         exclude: Option<NodeId>,
     ) -> Result<()> {
@@ -445,58 +326,55 @@ impl Registry {
             let j = i + random_below(peers.len() - i);
             peers.swap(i, j);
         }
+        let chunks = gossip_chunks(entries, hops)?;
         for peer in &peers[..fanout] {
-            for chunk in entries.chunks(self.gossip_batch) {
-                let payload: Box<dyn Payload> = Box::new(RegistryPayload::Gossip {
-                    entries: chunk.to_vec(),
-                    hops,
-                });
-                if let Err(err) = self.mesh.send_packet(*peer, payload).await {
-                    debug!("Failed to gossip registry to {peer:X}: {err:?}");
+            for chunk in &chunks {
+                if let Err(err) = self.mesh.send_packet(*peer, Box::new(chunk.clone())).await {
+                    debug!("Failed to gossip registry to {peer:016x}: {err:?}");
                 }
             }
         }
         Ok(())
     }
 
-    pub(crate) async fn register_notifier(&mut self, notify: Weak<NotifyFn>) {
-        self.notifiers.push(notify);
+    #[no_reply]
+    pub(crate) async fn mark_peer_active(&mut self, id: NodeId, seen: Instant) {
+        if id != self.id {
+            self.active_peers.insert(id, seen);
+        }
     }
 
-    pub(crate) fn get_node_table(&self) -> HashMap<NodeId, (Node, Instant)> {
-        self.nodes.clone()
+    pub(crate) fn changed(&self) -> Arc<Notify> {
+        self.changed.clone()
     }
 
-    pub(crate) fn get_nodes(&self) -> Vec<NodeInfo> {
-        let now = Instant::now();
-        let mut nodes = self
-            .nodes
-            .iter()
-            .map(|(id, (node, last_seen))| NodeInfo {
-                id: *id,
-                name: node.name.clone(),
-                ips: node.ips.iter().map(|ip| ip.to_string()).collect(),
-                last_seen_ms: now.duration_since(*last_seen).as_millis() as i64,
-            })
-            .collect::<Vec<_>>();
-        nodes.sort_by_key(|node| node.id);
-        nodes
+    pub(crate) fn get_node_ids(&self) -> Vec<NodeId> {
+        self.nodes.keys().copied().collect()
+    }
+
+    pub(crate) fn get_nodes(&self, after: Option<NodeId>) -> NodePage {
+        node_page(&self.nodes, after)
+    }
+
+    pub(crate) fn get_node_names(&self) -> Vec<NodeName> {
+        let local = self.identities.snapshot();
+        std::iter::once(NodeName(self.id, local.cert.name().to_owned()))
+            .chain(
+                self.nodes
+                    .iter()
+                    .map(|(&id, (cert, _))| NodeName(id, cert.name().to_owned())),
+            )
+            .collect()
     }
 
     pub(crate) async fn get_stats(&self) -> RegistryStats {
         let nodes = self.nodes.len() as u64;
-        let ips = self.ips.lock().await.len() as u64;
-        RegistryStats { nodes, ips }
-    }
-
-    pub(crate) async fn get_local_ips(&self) -> Vec<String> {
-        match self.device_ips().await {
-            Ok(ips) => ips.iter().map(|ip| ip.to_string()).collect(),
-            Err(err) => {
-                warn!("Failed to read local IP addresses: {err:?}");
-                Vec::new()
-            }
-        }
+        let routes = self
+            .nodes
+            .values()
+            .map(|(cert, _)| cert.routes().len() as u64)
+            .sum();
+        RegistryStats { nodes, routes }
     }
 }
 
@@ -504,24 +382,70 @@ impl Registry {
 mod tests {
     use super::*;
 
-    fn entry(node: NodeId, claim: u64) -> IpEntry {
-        IpEntry {
-            node,
-            claim,
-            seen: Instant::now(),
+    #[test]
+    fn node_pages_return_every_route_in_id_order() {
+        use cryonet_uapi::CryonetUapi::GetNodesResponse;
+
+        let [node, _] = super::super::fixtures::max_route_identities();
+        let identity = node.snapshot();
+        let nodes = (1..=19)
+            .rev()
+            .map(|id| (id, (identity.cert.clone(), Instant::now())))
+            .collect();
+        let mut ids = Vec::new();
+        let mut after = None;
+        loop {
+            let page = node_page(&nodes, after);
+            let bytes = serde_json::to_vec(&GetNodesResponse(page)).unwrap();
+            assert!(bytes.len() <= 60 * 1024);
+            let GetNodesResponse(page) = serde_json::from_slice(&bytes).unwrap() else {
+                unreachable!()
+            };
+            for node in page.nodes {
+                assert_eq!(node.routes.len(), 255);
+                ids.push(node.id);
+            }
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
         }
+        assert_eq!(ids, (1..=19).collect::<Vec<_>>());
+    }
+
+    fn assert_gossip_roundtrip(entries: Vec<GossipEntry>, expected_hops: u8) -> Result<()> {
+        let chunks = gossip_chunks(entries.iter().cloned(), expected_hops)?;
+        assert!(chunks.len() > 1);
+        let mut decoded = Vec::new();
+        for RegistryPayload::Gossip { entries, hops } in chunks {
+            let frame = encode_gossip(entries, hops)?;
+            assert!(frame.len() <= MAX_GOSSIP_PAYLOAD);
+            let packet: Packet = rmp_serde::from_slice(&frame)?;
+            let RegistryPayload::Gossip { entries, hops } = packet.payload.into_payload().unwrap();
+            assert_eq!(hops, expected_hops);
+            decoded.extend(Arc::unwrap_or_clone(entries));
+        }
+        assert_eq!(decoded, entries);
+        Ok(())
     }
 
     #[test]
-    fn claim_wins_prefers_higher_claim() {
-        assert!(claim_wins(&entry(2, 100), 1, 101));
-        assert!(!claim_wins(&entry(2, 100), 1, 99));
+    fn gossip_respects_packet_budget_at_array_header_boundary() -> Result<()> {
+        for count in [15, 16] {
+            let mut entries: Vec<_> = (0..count).map(|id| GossipEntry(id, vec![0; 256])).collect();
+            // Exceed the budget by one byte on each side of the fixarray limit.
+            let size = encode_gossip(Arc::new(entries.clone()), 0)?.len();
+            entries[0].1.resize(256 + MAX_GOSSIP_PAYLOAD + 1 - size, 0);
+            assert_gossip_roundtrip(entries, 0)?;
+        }
+        Ok(())
     }
 
     #[test]
-    fn claim_wins_breaks_ties_by_node_id() {
-        assert!(claim_wins(&entry(2, 100), 1, 100));
-        assert!(!claim_wins(&entry(1, 100), 2, 100));
-        assert!(!claim_wins(&entry(1, 100), 1, 100));
+    fn gossip_batches_maximum_route_certificates() -> Result<()> {
+        let [node, _] = super::super::fixtures::max_route_identities();
+        let identity = node.snapshot();
+        let entry = GossipEntry(identity.cert.node_id(), identity.cert.as_bytes().to_vec());
+        assert_gossip_roundtrip(vec![entry; 13], 6)
     }
 }
