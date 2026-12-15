@@ -1,638 +1,522 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU8, AtomicU16, Ordering},
+//! In-band frames. The authenticated InnerFrameKind already distinguishes
+//! these from IP packets. All integer fields use network byte order.
+mod mtu;
+mod quality;
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+pub(super) use mtu::{MtuProber, MtuView};
+pub(super) use quality::{Quality, QualityView};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Report {
+    loss_ppm: u32,
+    ready: bool,
+}
+
+impl Report {
+    fn write(self, buf: &mut BytesMut) {
+        buf.put_u32(self.loss_ppm);
+        buf.put_u8(u8::from(self.ready));
+    }
+
+    fn read(buf: &mut &[u8]) -> Option<Self> {
+        let loss_ppm = buf.try_get_u32().ok()?;
+        let ready = buf.try_get_u8().ok()?;
+        (loss_ppm <= 1_000_000 && ready <= 1).then_some(Self {
+            loss_ppm,
+            ready: ready == 1,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Frame {
+    Probe {
+        token: u64,
+        size: u16,
     },
-    time::{Duration, Instant},
-};
-
-use bytes::{BufMut, Bytes, BytesMut};
-
-const MAGIC: &[u8; 8] = b"\0\0\0\0CNCT";
-const VERSION: u8 = 1;
-const HEADER_LEN: usize = 10;
-const PROBE_HEADER_LEN: usize = 20;
-const KIND_KEEPALIVE: u8 = 1;
-const KIND_PROBE: u8 = 2;
-const KIND_ACK: u8 = 3;
-const KEEPALIVE_FRAME: [u8; HEADER_LEN] =
-    [0, 0, 0, 0, b'C', b'N', b'C', b'T', VERSION, KIND_KEEPALIVE];
-
-pub(crate) const PMTU_INTERVAL: Duration = Duration::from_secs(600);
-pub(crate) const PMTU_CONFIRM_INTERVAL: Duration = Duration::from_secs(30);
-pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-pub(crate) const PROBE_TRIES: u8 = 2;
-const SEARCH_STEP: u16 = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ControlFrame {
-    Keepalive,
-    Probe { token: u64, size: u16 },
-    Ack { token: u64, size: u16 },
-    Unknown,
+    Ack {
+        token: u64,
+        size: u16,
+    },
+    EchoReq {
+        path_gen: u64,
+        seq: u64,
+        sent_us: u64,
+        report: Report,
+    },
+    EchoAck {
+        echoed_path_gen: u64,
+        responder_path_gen: u64,
+        seq: u64,
+        sent_us: u64,
+        report: Report,
+    },
+    LargeProbe {
+        path_gen: u64,
+        seq: u64,
+        size: u16,
+    },
+    LargeAck {
+        echoed_path_gen: u64,
+        responder_path_gen: u64,
+        seq: u64,
+    },
 }
 
-pub(crate) fn keepalive() -> Bytes {
-    Bytes::from_static(&KEEPALIVE_FRAME)
-}
-
-pub(crate) fn encode_probe(total_len: u16, token: u64) -> Bytes {
-    let len = usize::from(total_len);
-    let mut buf = BytesMut::with_capacity(len);
-    buf.extend_from_slice(MAGIC);
-    buf.put_u8(VERSION);
-    buf.put_u8(KIND_PROBE);
-    buf.put_u64(token);
-    buf.put_u16(total_len);
-    buf.resize(len, 0);
-    buf.freeze()
-}
-
-pub(crate) fn encode_ack(token: u64, size: u16) -> Bytes {
-    let mut buf = BytesMut::with_capacity(PROBE_HEADER_LEN);
-    buf.extend_from_slice(MAGIC);
-    buf.put_u8(VERSION);
-    buf.put_u8(KIND_ACK);
-    buf.put_u64(token);
-    buf.put_u16(size);
-    buf.freeze()
-}
-
-pub(crate) fn parse(data: &[u8]) -> Option<ControlFrame> {
-    if data.len() < HEADER_LEN || &data[..MAGIC.len()] != MAGIC.as_slice() {
-        return None;
-    }
-    if data[8] != VERSION {
-        return Some(ControlFrame::Unknown);
-    }
-    match data[9] {
-        KIND_KEEPALIVE => Some(ControlFrame::Keepalive),
-        kind @ (KIND_PROBE | KIND_ACK) => {
-            if data.len() < PROBE_HEADER_LEN {
-                return Some(ControlFrame::Unknown);
-            }
-            let token = u64::from_be_bytes(data[10..18].try_into().ok()?);
-            let size = u16::from_be_bytes(data[18..20].try_into().ok()?);
-            if kind == KIND_PROBE && usize::from(size) != data.len() {
-                return Some(ControlFrame::Unknown);
-            }
-            if kind == KIND_PROBE {
-                Some(ControlFrame::Probe { token, size })
-            } else {
-                Some(ControlFrame::Ack { token, size })
-            }
-        }
-        _ => Some(ControlFrame::Unknown),
-    }
-}
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MtuState {
-    Unknown,
-    Searching,
-    Confirmed,
-    Failed,
-}
-
-impl MtuState {
-    fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::Searching,
-            2 => Self::Confirmed,
-            3 => Self::Failed,
-            _ => Self::Unknown,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
+impl Frame {
+    pub(super) fn encode(self) -> Bytes {
+        let mut buf = BytesMut::new();
         match self {
-            Self::Unknown => "unknown",
-            Self::Searching => "searching",
-            Self::Confirmed => "confirmed",
-            Self::Failed => "failed",
+            Self::Probe { token, size } => {
+                buf.put_u8(1);
+                buf.put_u64(token);
+                buf.resize(size.into(), 0);
+            }
+            Self::Ack { token, size } => {
+                buf.put_u8(2);
+                buf.put_u64(token);
+                buf.put_u16(size);
+            }
+            Self::EchoReq {
+                path_gen,
+                seq,
+                sent_us,
+                report,
+            } => {
+                buf.put_u8(3);
+                buf.put_u64(path_gen);
+                buf.put_u64(seq);
+                buf.put_u64(sent_us);
+                report.write(&mut buf);
+            }
+            Self::EchoAck {
+                echoed_path_gen,
+                responder_path_gen,
+                seq,
+                sent_us,
+                report,
+            } => {
+                buf.put_u8(4);
+                buf.put_u64(echoed_path_gen);
+                buf.put_u64(responder_path_gen);
+                buf.put_u64(seq);
+                buf.put_u64(sent_us);
+                report.write(&mut buf);
+            }
+            Self::LargeProbe {
+                path_gen,
+                seq,
+                size,
+            } => {
+                buf.put_u8(5);
+                buf.put_u64(path_gen);
+                buf.put_u64(seq);
+                buf.resize(size.into(), 0);
+            }
+            Self::LargeAck {
+                echoed_path_gen,
+                responder_path_gen,
+                seq,
+            } => {
+                buf.put_u8(6);
+                buf.put_u64(echoed_path_gen);
+                buf.put_u64(responder_path_gen);
+                buf.put_u64(seq);
+            }
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct MtuView {
-    pub(crate) path_mtu: Option<u16>,
-    pub(crate) mpls_mtu: Option<u16>,
-    pub(crate) state: &'static str,
-}
-
-pub(crate) struct MtuSnapshot {
-    limit: AtomicU16,
-    state: AtomicU8,
-    pi: u16,
-    headroom: u16,
-    mpls: bool,
-}
-
-impl MtuSnapshot {
-    pub(crate) fn new(pi: u16, headroom: u16, mpls: bool) -> Self {
-        Self {
-            limit: AtomicU16::new(0),
-            state: AtomicU8::new(0),
-            pi,
-            headroom,
-            mpls,
-        }
+        buf.freeze()
     }
 
-    pub(crate) fn limit(&self) -> Option<u16> {
-        match self.limit.load(Ordering::Relaxed) {
-            0 => None,
-            limit => Some(limit),
-        }
-    }
-
-    pub(crate) fn state(&self) -> MtuState {
-        MtuState::from_u8(self.state.load(Ordering::Relaxed))
-    }
-
-    fn set_state(&self, state: MtuState) {
-        self.state.store(state as u8, Ordering::Relaxed);
-    }
-
-    fn set_limit(&self, limit: u16) {
-        self.limit.store(limit, Ordering::Relaxed);
-        self.set_state(MtuState::Confirmed);
-    }
-
-    fn set_searching_limit(&self, limit: u16) {
-        self.limit.store(limit, Ordering::Relaxed);
-        self.set_state(MtuState::Searching);
-    }
-
-    pub(crate) fn view(&self) -> MtuView {
-        let Some(limit) = self.limit() else {
-            return MtuView {
-                path_mtu: None,
-                mpls_mtu: None,
-                state: self.state().as_str(),
-            };
+    pub(super) fn parse(mut data: &[u8]) -> Option<Self> {
+        // Echo the actual received length so truncated probes cannot raise PMTU.
+        let size = u16::try_from(data.len()).ok()?;
+        let frame = match data.try_get_u8().ok()? {
+            1 => {
+                return Some(Self::Probe {
+                    token: data.try_get_u64().ok()?,
+                    size,
+                });
+            }
+            2 => Self::Ack {
+                token: data.try_get_u64().ok()?,
+                size: data.try_get_u16().ok()?,
+            },
+            3 => Self::EchoReq {
+                path_gen: data.try_get_u64().ok()?,
+                seq: data.try_get_u64().ok()?,
+                sent_us: data.try_get_u64().ok()?,
+                report: Report::read(&mut data)?,
+            },
+            4 => Self::EchoAck {
+                echoed_path_gen: data.try_get_u64().ok()?,
+                responder_path_gen: data.try_get_u64().ok()?,
+                seq: data.try_get_u64().ok()?,
+                sent_us: data.try_get_u64().ok()?,
+                report: Report::read(&mut data)?,
+            },
+            5 => {
+                return Some(Self::LargeProbe {
+                    path_gen: data.try_get_u64().ok()?,
+                    seq: data.try_get_u64().ok()?,
+                    size,
+                });
+            }
+            6 => Self::LargeAck {
+                echoed_path_gen: data.try_get_u64().ok()?,
+                responder_path_gen: data.try_get_u64().ok()?,
+                seq: data.try_get_u64().ok()?,
+            },
+            _ => return None,
         };
-        let mpls_mtu = limit.saturating_sub(self.pi);
-        let path_mtu = if self.mpls {
-            mpls_mtu.saturating_sub(self.headroom)
-        } else {
-            mpls_mtu
-        };
-        MtuView {
-            path_mtu: Some(path_mtu),
-            mpls_mtu: Some(mpls_mtu),
-            state: self.state().as_str(),
-        }
-    }
-
-    fn is_mpls(&self, packet: &[u8]) -> bool {
-        if self.pi == 0 || packet.len() < 4 {
-            return false;
-        }
-        let proto = u16::from_be_bytes([packet[2], packet[3]]);
-        proto == 0x8847 || proto == 0x8848
-    }
-
-    pub(crate) fn cap_for(&self, packet: &[u8]) -> Option<(usize, u16, bool)> {
-        let limit = usize::from(self.limit()?);
-        let is_mpls = self.is_mpls(packet);
-        let l3 = limit.saturating_sub(usize::from(self.pi));
-        let cap_l3 = if self.mpls && !is_mpls {
-            l3.saturating_sub(usize::from(self.headroom))
-        } else {
-            l3
-        };
-        Some((cap_l3 + usize::from(self.pi), cap_l3 as u16, is_mpls))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProbeKind {
-    Search,
-    Confirm,
-}
-
-struct Probe {
-    kind: ProbeKind,
-    token: u64,
-    size: u16,
-    deadline: Instant,
-    tries: u8,
-}
-
-pub(crate) struct MtuProber {
-    floor: u16,
-    ceiling: u16,
-    lo: u16,
-    hi: u16,
-    active: Option<Probe>,
-    next_round: Instant,
-    confirm: u8,
-    confirmed: bool,
-    confirm_due: Option<Instant>,
-    snapshot: Arc<MtuSnapshot>,
-}
-
-impl MtuProber {
-    pub(crate) fn new(floor: u16, ceiling: u16, snapshot: Arc<MtuSnapshot>, now: Instant) -> Self {
-        let floor = floor.max(PROBE_HEADER_LEN as u16).min(ceiling);
-        snapshot.set_state(MtuState::Searching);
-        Self {
-            floor,
-            ceiling,
-            lo: floor,
-            hi: ceiling,
-            active: None,
-            next_round: now,
-            confirm: 0,
-            confirmed: false,
-            confirm_due: None,
-            snapshot,
-        }
-    }
-
-    pub(crate) fn on_data(&mut self, now: Instant) -> bool {
-        if !self.confirmed || self.active.is_some() || self.confirm_due.is_some() {
-            return false;
-        }
-        self.confirm_due = Some(now + PMTU_CONFIRM_INTERVAL);
-        true
-    }
-
-    pub(crate) fn on_send_error(&mut self, now: Instant, size: u16) -> bool {
-        let upper = size.saturating_sub(1);
-        if self.snapshot.state() == MtuState::Searching && self.active.is_some() {
-            if upper < self.lo {
-                self.fail(now);
-            } else {
-                self.hi = self.hi.min(upper);
-            }
-            return true;
-        }
-        self.active = None;
-        self.confirmed = false;
-        self.confirm_due = None;
-        self.confirm = 0;
-        self.lo = self.floor;
-        self.hi = upper.clamp(self.floor, self.ceiling);
-        self.next_round = now;
-        self.snapshot.set_searching_limit(self.floor);
-        true
-    }
-
-    pub(crate) fn poll(&mut self, now: Instant) -> Option<Bytes> {
-        if let Some(active) = &mut self.active {
-            if now < active.deadline {
-                return None;
-            }
-            if active.tries < PROBE_TRIES {
-                active.tries += 1;
-                active.deadline = now + PROBE_TIMEOUT;
-                return Some(encode_probe(active.size, active.token));
-            }
-            let size = active.size;
-            let kind = active.kind;
-            self.active = None;
-            if kind == ProbeKind::Confirm {
-                self.confirmed = false;
-                self.confirm_due = None;
-                self.snapshot.set_limit(self.floor);
-                self.snapshot.set_state(MtuState::Searching);
-                self.lo = self.floor;
-                self.hi = size.saturating_sub(1);
-                self.confirm = 0;
-                self.next_round = now;
-            } else {
-                self.confirm = 0;
-                self.hi = size.saturating_sub(1);
-            }
-        }
-
-        if now >= self.next_round {
-            self.confirmed = false;
-            self.confirm_due = None;
-            self.snapshot.set_state(MtuState::Searching);
-        } else if self.confirmed && self.confirm_due.is_some_and(|due| now >= due) {
-            self.confirm_due = None;
-            let size = self.snapshot.limit().unwrap_or(self.hi);
-            return Some(self.start(size, now, ProbeKind::Confirm));
-        } else {
-            return None;
-        }
-
-        if self.hi < self.lo {
-            self.fail(now);
-            return None;
-        }
-        if self.hi - self.lo < SEARCH_STEP {
-            if self.lo < self.hi {
-                return Some(self.start(self.hi, now, ProbeKind::Search));
-            }
-            if self.confirm >= 2 {
-                self.finish(now);
-                return None;
-            }
-            return Some(self.start(self.lo, now, ProbeKind::Search));
-        }
-        let mid = self.lo + (self.hi - self.lo).div_ceil(2);
-        Some(self.start(mid, now, ProbeKind::Search))
-    }
-
-    pub(crate) fn next_wakeup(&self) -> Instant {
-        if let Some(active) = &self.active {
-            return active.deadline;
-        }
-        if self.confirmed {
-            return self
-                .confirm_due
-                .map_or(self.next_round, |due| due.min(self.next_round));
-        }
-        self.next_round
-    }
-
-    fn start(&mut self, size: u16, now: Instant, kind: ProbeKind) -> Bytes {
-        let token = rand::random();
-        self.active = Some(Probe {
-            kind,
-            token,
-            size,
-            deadline: now + PROBE_TIMEOUT,
-            tries: 0,
-        });
-        encode_probe(size, token)
-    }
-
-    pub(crate) fn on_ack(&mut self, token: u64, size: u16, now: Instant) {
-        let Some(active) = &self.active else {
-            return;
-        };
-        if active.token != token || active.size != size {
-            return;
-        }
-        let kind = active.kind;
-        self.active = None;
-        if kind == ProbeKind::Confirm {
-            self.confirmed = true;
-            self.confirm_due = None;
-            self.snapshot.set_state(MtuState::Confirmed);
-            return;
-        }
-        self.lo = self.lo.max(size);
-        if self.hi - self.lo < SEARCH_STEP {
-            self.confirm += 1;
-            if self.confirm >= 2 {
-                self.finish(now);
-            }
-        }
-    }
-
-    fn finish(&mut self, now: Instant) {
-        self.snapshot.set_limit(self.lo);
-        self.next_round = now + PMTU_INTERVAL;
-        self.lo = self.floor;
-        self.hi = self.ceiling;
-        self.confirm = 0;
-        self.confirmed = true;
-        self.confirm_due = None;
-    }
-
-    fn fail(&mut self, now: Instant) {
-        self.snapshot.set_state(MtuState::Failed);
-        self.next_round = now + PMTU_INTERVAL;
-        self.lo = self.floor;
-        self.hi = self.ceiling;
-        self.confirm = 0;
-        self.confirmed = false;
-        self.confirm_due = None;
-        self.active = None;
+        data.is_empty().then_some(frame)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+    use crate::config::Timing;
 
-    #[test]
-    fn control_frames_roundtrip() {
-        assert_eq!(parse(&keepalive()), Some(ControlFrame::Keepalive));
-
-        let probe = encode_probe(1400, 42);
-        assert_eq!(
-            parse(&probe),
-            Some(ControlFrame::Probe {
-                token: 42,
-                size: 1400
-            })
-        );
-        assert_eq!(
-            parse(&encode_ack(42, 1400)),
-            Some(ControlFrame::Ack {
-                token: 42,
-                size: 1400
-            })
-        );
+    fn endpoint(generation: u64, now: Instant, timing: Timing) -> Quality {
+        Quality::new(
+            timing,
+            QualityView {
+                local_path_gen: generation,
+                ..QualityView::default()
+            },
+            now,
+        )
     }
 
-    #[test]
-    fn data_packets_are_not_control_frames() {
-        assert_eq!(parse(&[0x45; 40]), None);
-        assert_eq!(parse(&[0x60; 40]), None);
-        let mut pi = vec![0u8; 44];
-        pi[2] = 0x08;
-        assert_eq!(parse(&pi), None);
-    }
+    #[derive(Default)]
+    struct Wire(u64);
 
-    #[test]
-    fn cap_accounts_for_pi_and_mpls_headroom() {
-        let snapshot = MtuSnapshot::new(4, 8, true);
-        snapshot.set_limit(1452);
-
-        let mut ip = vec![0u8; 4 + 20];
-        ip[2] = 0x08;
-        ip[3] = 0x00;
-        let (cap_data, cap_l3, is_mpls) = snapshot.cap_for(&ip).unwrap();
-        assert_eq!(cap_data, 4 + 1440);
-        assert_eq!(cap_l3, 1440);
-        assert!(!is_mpls);
-
-        let mut mpls = vec![0u8; 4 + 20];
-        mpls[2] = 0x88;
-        mpls[3] = 0x47;
-        let (cap_data, cap_l3, is_mpls) = snapshot.cap_for(&mpls).unwrap();
-        assert_eq!(cap_data, 4 + 1448);
-        assert_eq!(cap_l3, 1448);
-        assert!(is_mpls);
-    }
-
-    #[test]
-    fn next_wakeup_follows_the_active_probe() {
-        let snapshot = Arc::new(MtuSnapshot::new(0, 0, false));
-        let now = Instant::now();
-        let mut prober = MtuProber::new(1280, 1452, snapshot, now);
-        assert_eq!(prober.next_wakeup(), now);
-
-        let frame = prober.poll(now).unwrap();
-        let (token, size) = match parse(&frame).unwrap() {
-            ControlFrame::Probe { token, size } => (token, size),
-            _ => panic!("expected probe"),
-        };
-        assert!(prober.next_wakeup() > now);
-
-        prober.on_ack(token, size, now);
-        assert!(prober.next_wakeup() <= now);
-    }
-
-    fn confirmed_prober() -> (MtuProber, Arc<MtuSnapshot>, Instant) {
-        let snapshot = Arc::new(MtuSnapshot::new(0, 0, false));
-        let mut prober = MtuProber::new(1280, 1452, snapshot.clone(), Instant::now());
-        let mut now = Instant::now();
-        for _ in 0..64 {
-            if let Some(frame) = prober.poll(now) {
-                let (token, size) = match parse(&frame).unwrap() {
-                    ControlFrame::Probe { token, size } => (token, size),
-                    _ => panic!("expected probe"),
-                };
-                prober.on_ack(token, size, now);
-            } else if snapshot.state() == MtuState::Confirmed {
-                break;
-            }
-            now += Duration::from_millis(10);
-        }
-        assert_eq!(snapshot.state(), MtuState::Confirmed);
-        (prober, snapshot, now)
-    }
-
-    #[test]
-    fn local_send_error_researches_below_failed_size() {
-        let (mut prober, snapshot, now) = confirmed_prober();
-        assert_eq!(snapshot.limit(), Some(1452));
-        assert!(prober.on_send_error(now, 1452));
-        assert_eq!(snapshot.state(), MtuState::Searching);
-        assert_eq!(snapshot.limit(), Some(1280));
-        let frame = prober.poll(now).expect("search probe");
-        let size = match parse(&frame).unwrap() {
-            ControlFrame::Probe { size, .. } => size,
-            _ => panic!("expected probe"),
-        };
-        assert!(size < 1452);
-    }
-
-    #[test]
-    fn confirmation_runs_after_data_and_waits_for_the_interval() {
-        let (mut prober, snapshot, now) = confirmed_prober();
-        assert_eq!(snapshot.limit(), Some(1452));
-        assert!(prober.next_wakeup() >= now + PMTU_INTERVAL - Duration::from_millis(20));
-
-        assert!(prober.on_data(now));
-        assert_eq!(prober.next_wakeup(), now + PMTU_CONFIRM_INTERVAL);
-        assert!(!prober.on_data(now));
-    }
-
-    #[test]
-    fn confirmation_success_keeps_the_limit_and_rearms_on_data() {
-        let (mut prober, snapshot, now) = confirmed_prober();
-        let full_due = prober.next_wakeup();
-        assert!(full_due >= now + PMTU_INTERVAL - Duration::from_millis(20));
-        assert!(prober.on_data(now));
-        let due = prober.next_wakeup();
-        assert_eq!(due, now + PMTU_CONFIRM_INTERVAL);
-        let frame = prober.poll(due).unwrap();
-        let (token, size) = match parse(&frame).unwrap() {
-            ControlFrame::Probe { token, size } => (token, size),
-            _ => panic!("expected probe"),
-        };
-        assert_eq!(size, 1452);
-
-        prober.on_ack(token, size, due);
-        assert_eq!(snapshot.limit(), Some(1452));
-        assert_eq!(snapshot.state(), MtuState::Confirmed);
-        assert_eq!(prober.next_wakeup(), full_due);
-
-        assert!(prober.on_data(due));
-        assert_eq!(prober.next_wakeup(), due + PMTU_CONFIRM_INTERVAL);
-    }
-
-    #[test]
-    fn confirmation_failure_drops_to_floor_and_researches() {
-        let (mut prober, snapshot, now) = confirmed_prober();
-        assert!(prober.on_data(now));
-        let due = prober.next_wakeup();
-        assert!(prober.poll(due - Duration::from_millis(1)).is_none());
-
-        let frame = prober.poll(due).unwrap();
-        let (_, size) = match parse(&frame).unwrap() {
-            ControlFrame::Probe { token, size } => (token, size),
-            _ => panic!("expected probe"),
-        };
-        assert_eq!(size, 1452);
-
-        let mut timeout = due;
-        for _ in 0..2 {
-            timeout += PROBE_TIMEOUT + Duration::from_millis(1);
-            let frame = prober.poll(timeout).unwrap();
-            let (_, size) = match parse(&frame).unwrap() {
-                ControlFrame::Probe { token, size } => (token, size),
-                _ => panic!("expected probe"),
-            };
-            assert_eq!(size, 1452);
+    impl Wire {
+        fn order(&mut self) -> (u32, u64) {
+            self.0 += 1;
+            (1, self.0)
         }
 
-        timeout += PROBE_TIMEOUT + Duration::from_millis(1);
-        let frame = prober.poll(timeout).unwrap();
-        let (_, size) = match parse(&frame).unwrap() {
-            ControlFrame::Probe { token, size } => (token, size),
-            _ => panic!("expected probe"),
-        };
-        assert!(size < 1452);
-        assert_eq!(snapshot.limit(), Some(1280));
-        assert_eq!(snapshot.state(), MtuState::Searching);
-    }
-
-    #[test]
-    fn prober_converges_to_a_reachable_size() {
-        let snapshot = Arc::new(MtuSnapshot::new(0, 0, false));
-        let mut prober = MtuProber::new(1280, 1452, snapshot.clone(), Instant::now());
-        let mut now = Instant::now();
-        for _ in 0..64 {
-            if let Some(frame) = prober.poll(now) {
-                let (token, size) = match parse(&frame).unwrap() {
-                    ControlFrame::Probe { token, size } => (token, size),
-                    _ => panic!("expected probe"),
-                };
-                prober.on_ack(token, size, now);
-            } else if snapshot.state() == MtuState::Confirmed {
-                break;
-            }
-            now += Duration::from_millis(10);
-        }
-        assert_eq!(snapshot.state(), MtuState::Confirmed);
-        assert_eq!(snapshot.limit(), Some(1452));
-    }
-
-    #[test]
-    fn prober_respects_a_lower_path_limit() {
-        let snapshot = Arc::new(MtuSnapshot::new(0, 0, false));
-        let mut prober = MtuProber::new(576, 1452, snapshot.clone(), Instant::now());
-        let mut now = Instant::now();
-        for _ in 0..256 {
-            if let Some(frame) = prober.poll(now) {
-                let (token, size) = match parse(&frame).unwrap() {
-                    ControlFrame::Probe { token, size } => (token, size),
-                    _ => panic!("expected probe"),
-                };
-                if size <= 1232 {
-                    prober.on_ack(token, size, now);
-                } else {
-                    now += PROBE_TIMEOUT + Duration::from_millis(1);
+        fn transfer(
+            &mut self,
+            sender: &mut Quality,
+            receiver: &mut Quality,
+            now: Instant,
+            lose_large: bool,
+        ) -> usize {
+            let mut large = 0;
+            while let Some(frame) = sender.poll(now, Some(1443)) {
+                let bytes = frame.encode();
+                if matches!(frame, Frame::LargeProbe { .. }) {
+                    assert_eq!(bytes.len(), 1443);
+                    large += 1;
+                    if lose_large {
+                        continue;
+                    }
                 }
-            } else if snapshot.state() == MtuState::Confirmed {
-                break;
+                let reply = receiver
+                    .receive(Frame::parse(&bytes).unwrap(), self.order(), now)
+                    .unwrap();
+                sender.receive(Frame::parse(&reply.encode()).unwrap(), self.order(), now);
             }
-            now += Duration::from_millis(10);
+            large
         }
-        assert_eq!(snapshot.state(), MtuState::Confirmed);
-        assert_eq!(snapshot.limit(), Some(1232));
+    }
+
+    #[test]
+    fn large_probes_match_the_supplied_inner_mtu() {
+        let now = Instant::now();
+        for mtu in [1360, 1423] {
+            let mut quality = endpoint(1, now, Timing::default());
+            let probe = std::iter::from_fn(|| quality.poll(now, Some(mtu)))
+                .find(|f| matches!(f, Frame::LargeProbe { .. }))
+                .unwrap();
+            assert_eq!(probe.encode().len(), usize::from(mtu));
+        }
+    }
+
+    #[test]
+    fn a_higher_rtt_costs_one_echo_and_does_not_freeze_the_estimate() {
+        let timing = Timing::default();
+        let start = Instant::now();
+        let mut a = endpoint(1, start, timing);
+        let mut b = endpoint(9, start, timing);
+        let mut wire = Wire::default();
+        for (n, ms) in [2, 600, 600, 600].into_iter().enumerate() {
+            let now = start + timing.echo * n as u32;
+            let ack = b.receive(a.echo(now), wire.order(), now).unwrap();
+            a.receive(ack, wire.order(), now + Duration::from_millis(ms));
+        }
+        assert_eq!(a.view.rtt_ms, Some(600.));
+        assert_eq!(a.view.tx_loss_ppm, Some(31_250));
+    }
+
+    #[test]
+    fn large_black_hole_is_reported_in_both_directions_even_during_warmup() {
+        let start = Instant::now();
+        let timing = Timing {
+            echo: Duration::from_millis(400),
+            large: Duration::from_secs(1),
+            ..Timing::default()
+        };
+        let mut a = endpoint(1, start, timing);
+        let mut b = endpoint(9, start, timing);
+        let mut wire = Wire::default();
+        let mut large = 0;
+        let mut now = start;
+        while now <= start + timing.echo * 2 {
+            large += wire.transfer(&mut a, &mut b, now, true);
+            wire.transfer(&mut b, &mut a, now, false);
+            now = a.next_wakeup(true).min(b.next_wakeup(true));
+        }
+        assert_eq!(large, 5);
+        assert_eq!(a.view.sample_seq, 8);
+        assert_eq!(a.view.tx_loss_ppm, Some(468_750));
+        assert_eq!(b.view.rx_loss_ppm, a.view.tx_loss_ppm);
+        assert_eq!(a.view.rx_loss_ppm, Some(0));
+        assert_eq!(a.take_recheck(), Some(1443));
+        assert_eq!(b.take_recheck(), None);
+        assert!(!a.view.baseline_ready && !b.view.baseline_ready);
+        while now < start + timing.large * 2 {
+            large += wire.transfer(&mut a, &mut b, now, true);
+            wire.transfer(&mut b, &mut a, now, false);
+            now = a.next_wakeup(true).min(b.next_wakeup(true));
+        }
+        assert_eq!(large, 6, "cooldown suppresses another burst");
+        assert_eq!(a.take_recheck(), None);
+    }
+
+    #[test]
+    fn recheck_requires_total_burst_loss_and_echo_traffic() {
+        let timing = Timing::default();
+        let start = Instant::now();
+        let after_burst = |heard| {
+            let mut a = endpoint(1, start, timing);
+            let mut b = endpoint(9, start, timing);
+            let mut wire = Wire::default();
+            let delayed = b.echo(start);
+            let order = wire.order();
+            a.receive(b.echo(start), wire.order(), start);
+            let mut replies = Vec::new();
+            let mut now = start;
+            while replies.len() <= timing.burst {
+                now = a.next_wakeup(true);
+                while let Some(frame) = a.poll(now, Some(1443)) {
+                    if let Frame::LargeProbe { .. } = frame {
+                        replies.push(b.receive(frame, wire.order(), now).unwrap());
+                    }
+                }
+            }
+            assert_eq!(a.take_recheck(), None);
+            if heard {
+                // Small packets can still arrive out of order during a burst.
+                a.receive(delayed, order, now);
+            }
+            (a, b, wire, replies, now)
+        };
+        for (heard, ack, expected) in [
+            (false, None, None),
+            (true, Some(1), None),
+            (true, Some(timing.burst), None),
+            (true, None, Some(1443)),
+        ] {
+            let (mut a, _, mut wire, replies, now) = after_burst(heard);
+            if let Some(i) = ack {
+                a.receive(replies[i], wire.order(), now);
+            }
+            a.poll(now + timing.echo, Some(1443));
+            assert_eq!(a.take_recheck(), expected);
+        }
+        let (mut a, mut b, mut wire, _, now) = after_burst(false);
+        let ack = b.receive(a.echo(now), wire.order(), now).unwrap();
+        a.receive(ack, wire.order(), now);
+        a.poll(now + timing.echo, Some(1443));
+        assert_eq!(a.take_recheck(), Some(1443));
+
+        let (mut a, _, _, _, now) = after_burst(true);
+        a.roam(1, now);
+        a.poll(now + timing.echo, Some(1443));
+        assert_eq!(a.take_recheck(), None);
+    }
+
+    #[test]
+    fn ready_latches_until_either_path_changes_and_reordered_acks_do_not_restore_it() {
+        let start = Instant::now();
+        let timing = Timing::default();
+        let mut a = endpoint(1, start, timing);
+        let mut b = endpoint(9, start, timing);
+        let mut wire = Wire::default();
+        for n in 0..=3 {
+            let now = start + timing.echo * n;
+            wire.transfer(&mut a, &mut b, now, n == 3);
+            wire.transfer(&mut b, &mut a, now, false);
+        }
+        let now = start + timing.echo * 3 + timing.echo / 4;
+        wire.transfer(&mut a, &mut b, now, false);
+        assert_eq!(a.view.tx_loss_ppm, Some(31_250));
+        assert!(a.view.baseline_ready && b.view.baseline_ready);
+        let old = b.receive(a.echo(now), wire.order(), now).unwrap();
+        let old_order = wire.order();
+        let before_roam = a.echo(now);
+        let request_order = wire.order();
+        let delayed = a.echo(now);
+        let delayed_order = wire.order();
+        b.roam(1, now);
+        // A request on the remapped port still carries the old path's loss
+        // and readiness. Reply so the peer can learn our new generation.
+        assert!(b.receive(before_roam, request_order, now).is_some());
+        assert_eq!(b.view.rx_loss_ppm, None);
+        wire.transfer(&mut b, &mut a, now, false);
+        assert_eq!(b.view.rx_loss_ppm, Some(0));
+        b.receive(delayed, delayed_order, now);
+        assert_eq!(b.view.rx_loss_ppm, Some(0));
+        a.receive(old, old_order, now);
+        assert_eq!((a.view.local_path_gen, a.view.remote_path_gen), (1, 10));
+        assert_eq!(a.view.sample_seq, 0);
+        assert_eq!(a.view.rtt_ms, None);
+        assert!(!a.view.baseline_ready && !b.view.baseline_ready);
+    }
+
+    fn confirm_path_mtu(mtu: &mut MtuProber, limit: u16) {
+        let now = mtu.next_wakeup().unwrap();
+        let timeout = Timing::default().probe_timeout(None);
+        let previous = mtu.view().pmtu;
+        while let Some(probe) = mtu.poll(now, timeout) {
+            let Frame::Probe { token, size } = Frame::parse(&probe.encode()).unwrap() else {
+                panic!()
+            };
+            if let Some(applied) = previous {
+                assert_eq!(mtu.target_mtu(applied), applied, "published a search bound");
+                if applied == limit {
+                    assert_eq!(mtu.limit(), limit, "limit changed on a stable path");
+                }
+            }
+            if size <= limit {
+                mtu.ack(token, size, now);
+            } else {
+                mtu.too_big(size, now);
+            }
+        }
+        assert_eq!(mtu.view().pmtu, Some(limit));
+    }
+
+    #[test]
+    fn mtu_search_finds_the_exact_inner_limit_and_rechecks_after_a_shrink() {
+        let mut mtu = MtuProber::new(Timing::default(), true, 1280, 1443, Instant::now());
+        for limit in [1443, 1360, 1360, 1320, 1443] {
+            confirm_path_mtu(&mut mtu, limit);
+        }
+    }
+
+    #[test]
+    fn a_pmtu_retry_can_succeed_before_echo_learns_the_higher_rtt() {
+        let timing = Timing::default();
+        let now = Instant::now();
+        let timeout = timing.probe_timeout(Some(Duration::from_millis(2)));
+        let mut mtu = MtuProber::new(timing, true, 1280, 1443, now);
+        confirm_path_mtu(&mut mtu, 1443);
+        mtu.start_recheck(1443, now);
+        let Some(Frame::Probe { token, size }) = mtu.poll(now, timeout) else {
+            panic!()
+        };
+        let Some(Frame::Probe { token: retry, .. }) = mtu.poll(now + timeout, timeout) else {
+            panic!()
+        };
+        let late = now + Duration::from_millis(600);
+        mtu.ack(token, size, late);
+        let arrival = late + timeout;
+        assert!(mtu.poll(arrival, timeout).is_none());
+        mtu.ack(retry, size, arrival);
+        assert_eq!(mtu.view().pmtu, Some(1443));
+        assert!(mtu.next_wakeup().unwrap() > arrival + timing.echo);
+    }
+
+    #[test]
+    fn a_fast_recheck_retries_the_confirmed_size_before_shrinking() {
+        let timing = Timing::default();
+        let timeout = timing.probe_timeout(None);
+        let now = Instant::now();
+        let mut mtu = MtuProber::new(timing, true, 1280, 1443, now);
+        confirm_path_mtu(&mut mtu, 1360);
+        mtu.start_recheck(1443, now);
+        assert!(mtu.poll(now, timeout).is_none());
+        mtu.start_recheck(1360, now);
+        let Some(Frame::Probe { token, size: 1360 }) = mtu.poll(now, timeout) else {
+            panic!()
+        };
+        mtu.start_recheck(1360, now);
+        assert!(mtu.poll(now, timeout).is_none());
+        mtu.ack(token, 1360, now);
+        assert!(mtu.poll(now, timeout).is_none());
+
+        mtu.start_recheck(1360, now);
+        for at in [now, now + timeout] {
+            assert!(matches!(
+                mtu.poll(at, timeout),
+                Some(Frame::Probe { size: 1360, .. })
+            ));
+            assert_eq!(mtu.view().pmtu, Some(1360));
+        }
+        confirm_path_mtu(&mut mtu, 1320);
+        assert_eq!(mtu.target_mtu(1360), 1320);
+    }
+
+    #[test]
+    fn handoff_clamps_the_tun_mtu_without_advertising_search_bounds() {
+        let timing = Timing::default();
+        let now = Instant::now();
+        let mut mtu = MtuProber::new(timing, true, 1280, 1423, now);
+        assert_eq!(mtu.target_mtu(1443), 1423);
+        assert_eq!(mtu.target_mtu(1360), 1360);
+        mtu.too_big(1423, now);
+        assert_eq!(mtu.target_mtu(1423), 1423);
+        mtu.too_big(1280, now);
+        assert_eq!(mtu.target_mtu(1423), 1280);
+    }
+
+    #[test]
+    fn unverified_floor_still_probes_at_full_size_and_recovers_at_the_exact_floor() {
+        let timing = Timing::default();
+        let start = Instant::now();
+        let mut mtu = MtuProber::new(timing, true, 1280, 1443, start);
+        let disabled = MtuProber::new(timing, false, 1280, 1443, start);
+        assert_eq!(disabled.view().pmtu, Some(1443));
+        assert_eq!(disabled.target_mtu(1280), 1443);
+        assert!(!disabled.view().pmtu_verified);
+        assert!(disabled.next_wakeup().is_none());
+        assert_eq!(mtu.view().pmtu, None);
+        let timeout = timing.probe_timeout(None);
+        let search = |mtu: &mut MtuProber, limit: u16| {
+            let mut now = mtu.next_wakeup().unwrap();
+            let deadline = now + timing.large * 6;
+            while now < deadline {
+                let Some(Frame::Probe { token, size }) = mtu.poll(now, timeout) else {
+                    break;
+                };
+                if size <= limit {
+                    mtu.ack(token, size, now);
+                }
+                now = mtu.next_wakeup().unwrap();
+            }
+        };
+
+        search(&mut mtu, 1280 - 16);
+        assert_eq!(mtu.view().pmtu, Some(1280));
+        assert!(!mtu.view().pmtu_verified);
+        let mut quality = endpoint(1, start, timing);
+        let large = std::iter::from_fn(|| quality.poll(start, mtu.view().pmtu))
+            .find(|f| matches!(f, Frame::LargeProbe { .. }))
+            .unwrap();
+        assert_eq!(large.encode().len(), 1280);
+
+        search(&mut mtu, 1280);
+        assert_eq!(mtu.view().pmtu, Some(1280));
+        assert!(mtu.view().pmtu_verified);
+        let next = mtu.next_wakeup().unwrap();
+        mtu.start_recheck(1280, next - timing.echo);
+        assert_eq!(mtu.next_wakeup(), Some(next));
     }
 }
