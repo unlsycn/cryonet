@@ -1,35 +1,111 @@
 use std::{
-    collections::VecDeque,
-    net::IpAddr,
+    net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use aes_gcm::{Aes128Gcm, Key, KeyInit, Nonce, aead::Aead};
-use anyhow::{Result, bail};
+use anyhow::{Result, ensure};
 use bytes::{Bytes, BytesMut};
-use tokio::sync::watch;
+use cryonet_cert::Certificate;
+use snow::StatelessTransportState;
 use tracing::debug;
 
+use super::session::Session;
+use crate::{
+    config::Timing,
+    transport::{RouteHandle, Transport},
+    utils::Instant,
+};
+
 const DEFAULT_UNDERLAY_MTU: u16 = 1500;
-const ENCRYPTED_OVERHEAD: u16 = 4 + 16 + 28;
-const PLAINTEXT_OVERHEAD: u16 = 4 + 28;
+const DATA_FRAME_VERSION: u8 = 2;
+const DATA_FRAME_HEADER: usize = 12;
+const DATA_FRAME_TAG: usize = 16;
+const INNER_FRAME_KIND: usize = 1;
+pub(crate) const DATA_OVERHEAD: u16 =
+    (DATA_FRAME_HEADER + DATA_FRAME_TAG + INNER_FRAME_KIND) as u16;
+const INNER_TUN_PACKET: u8 = 0x01;
+const INNER_CONTROL: u8 = 0x02;
 
-use crate::transport::RouteHandle;
-use crate::{mesh::packet::NodeId, utils::Instant};
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PathKey {
-    pub(crate) index: bool,
-    pub(crate) key: Key<Aes128Gcm>,
+pub(crate) fn tun_mtu(underlay_mtu: u16, ipv4: bool) -> u16 {
+    underlay_mtu.saturating_sub(DATA_OVERHEAD + if ipv4 { 28 } else { 48 })
 }
 
-pub(crate) enum ProbeRole {
-    Initiator,
-    Responder,
+pub(crate) enum InnerFrame {
+    TunIpPacket(Bytes),
+    InBandControl(Bytes, (u32, u64)),
+}
+
+pub(super) struct PathKey {
+    epoch: u32,
+    transport: StatelessTransportState,
+    nonce: AtomicU64,
+    replay: Mutex<ReplayWindow>,
+    pub created_at: Instant,
+    max_age: Duration,
+}
+
+impl PathKey {
+    pub fn new(epoch: u32, transport: StatelessTransportState, timing: Timing) -> Self {
+        Self {
+            epoch,
+            transport,
+            nonce: AtomicU64::new(0),
+            replay: Mutex::default(),
+            created_at: Instant::now(),
+            max_age: timing.key_max_age(),
+        }
+    }
+
+    pub fn hard_expired(&self) -> bool {
+        self.created_at.elapsed() >= self.max_age || self.nonce.load(Ordering::Relaxed) >= 1 << 32
+    }
+
+    fn encrypt(&self, kind: u8, data: &[u8]) -> Result<Bytes> {
+        ensure!(self.created_at.elapsed() < self.max_age, "data key expired");
+        let nonce = self
+            .nonce
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 1 << 32).then_some(n + 1)
+            })
+            .map_err(|_| anyhow::anyhow!("data nonce limit reached"))?;
+        let mut frame = BytesMut::zeroed(data.len() + DATA_OVERHEAD as usize);
+        let (header, ciphertext) = frame.split_at_mut(DATA_FRAME_HEADER);
+        header[0] = 0x80 | (DATA_FRAME_VERSION & 0x3f);
+        header[1..4].copy_from_slice(&self.epoch.to_be_bytes()[1..]);
+        header[4..].copy_from_slice(&nonce.to_be_bytes());
+        let mut plaintext = Vec::with_capacity(data.len() + INNER_FRAME_KIND);
+        plaintext.push(kind);
+        plaintext.extend_from_slice(data);
+        self.transport
+            .write_message_with_additional_data(nonce, header, &plaintext, ciphertext)?;
+        Ok(frame.freeze())
+    }
+
+    fn decrypt(&self, header: &[u8], ciphertext: &[u8]) -> Result<(InnerFrame, bool)> {
+        ensure!(self.created_at.elapsed() < self.max_age, "data key expired");
+        let nonce = u64::from_be_bytes(header[4..12].try_into()?);
+        let mut plaintext = BytesMut::zeroed(ciphertext.len() - DATA_FRAME_TAG);
+        self.transport.read_message_with_additional_data(
+            nonce,
+            header,
+            ciphertext,
+            &mut plaintext,
+        )?;
+        let mut replay = self.replay.lock().unwrap();
+        let newest = replay.highest.is_none_or(|last| nonce > last);
+        ensure!(replay.accept(nonce), "replayed data frame");
+        let data = plaintext.freeze();
+        let frame = match data[0] {
+            INNER_TUN_PACKET => InnerFrame::TunIpPacket(data.slice(1..)),
+            INNER_CONTROL => InnerFrame::InBandControl(data.slice(1..), (self.epoch, nonce)),
+            _ => anyhow::bail!("unknown inner frame kind"),
+        };
+        Ok((frame, newest))
+    }
 }
 
 #[derive(Clone)]
@@ -37,14 +113,14 @@ pub(crate) struct Traffic {
     sent: Arc<AtomicU64>,
     received: Arc<AtomicU64>,
     last_rx: Arc<AtomicU64>,
+    current_rx: Arc<AtomicU64>,
     epoch: Instant,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct TrafficSnapshot {
-    pub(crate) sent: u64,
-    pub(crate) received: u64,
-    pub(crate) last_rx: Option<Instant>,
+#[derive(Clone, Copy, Default)]
+pub(super) struct TrafficTotals {
+    pub sent: u64,
+    pub received: u64,
 }
 
 impl Traffic {
@@ -53,6 +129,7 @@ impl Traffic {
             sent: Arc::new(AtomicU64::new(0)),
             received: Arc::new(AtomicU64::new(0)),
             last_rx: Arc::new(AtomicU64::new(0)),
+            current_rx: Arc::new(AtomicU64::new(0)),
             epoch: Instant::now(),
         }
     }
@@ -61,285 +138,243 @@ impl Traffic {
         self.sent.fetch_add(len as u64, Ordering::Relaxed);
     }
 
-    fn mark_received(&self, len: usize) {
-        self.received.fetch_add(len as u64, Ordering::Relaxed);
-        self.last_rx
-            .store(self.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    pub fn current_rx(&self) -> u64 {
+        self.current_rx.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn snapshot(&self) -> TrafficSnapshot {
+    pub(super) fn mark_received(&self, len: usize, current: bool, carrier: bool) {
+        if current {
+            self.current_rx.fetch_add(1, Ordering::Relaxed);
+        }
+        self.received.fetch_add(len as u64, Ordering::Relaxed);
+        if current || carrier {
+            self.last_rx.store(
+                (self.epoch.elapsed().as_nanos() as u64).max(1),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    pub(super) fn last_rx(&self) -> Option<Instant> {
         let last = self.last_rx.load(Ordering::Relaxed);
-        TrafficSnapshot {
-            sent: self.sent.load(Ordering::Relaxed),
-            received: self.received.load(Ordering::Relaxed),
-            last_rx: (last != 0).then(|| self.epoch + Duration::from_nanos(last)),
+        (last != 0).then(|| self.epoch + Duration::from_nanos(last))
+    }
+
+    pub(super) fn add_to(&self, totals: &mut TrafficTotals) {
+        totals.sent += self.sent.load(Ordering::Relaxed);
+        totals.received += self.received.load(Ordering::Relaxed);
+    }
+}
+
+pub(super) struct Handoff {
+    pub transport: Arc<Transport>,
+    pub sender: PathSender,
+    pub receiver: PathReceiver,
+    pub first_batch: Vec<InnerFrame>,
+}
+
+impl Handoff {
+    pub(super) fn retire(self, timing: Timing) -> Drain {
+        Drain {
+            receiver: self.receiver,
+            _transport: self.transport,
+            deadline: Instant::now() + timing.confirm_timeout(),
+        }
+    }
+}
+
+/// Only the receive half survives a switch. Keep the UDP workers alive until
+/// this route is explicitly closed, even if the actor drops its last reference.
+pub(super) struct Drain {
+    receiver: PathReceiver,
+    _transport: Arc<Transport>,
+    deadline: Instant,
+}
+
+impl Drain {
+    pub(super) async fn receive(drain: Option<&Self>) -> Option<(Vec<Bytes>, Arc<Certificate>)> {
+        let Some(drain) = drain else {
+            return std::future::pending().await;
+        };
+        let packets = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(drain.deadline) => return None,
+            batch = drain.receiver.route.recv_batch_with_source() => batch.ok()?,
+        };
+        let packets = packets
+            .into_iter()
+            .filter_map(|(data, _, _)| {
+                let (epoch, header, ciphertext) = PathReceiver::split_frame(&data).ok()?;
+                let (frame, _) = drain
+                    .receiver
+                    .session
+                    .drain(epoch, |key| key.decrypt(header, ciphertext))
+                    .ok()?;
+                match frame {
+                    InnerFrame::TunIpPacket(packet) => Some(packet),
+                    InnerFrame::InBandControl(..) => None,
+                }
+            })
+            .collect();
+        Some((packets, drain.receiver.peer_cert()))
+    }
+
+    pub(super) async fn close(drain: &mut Option<Self>) {
+        if let Some(old) = drain.take() {
+            old.receiver.route.close().await;
         }
     }
 }
 
 pub(crate) struct PathSender {
-    id: NodeId,
-    peer_id: NodeId,
-    route: Arc<RouteHandle>,
-    key: watch::Receiver<Option<PathKey>>,
-    aes: Aes128Gcm,
-    counter: u32,
-    encrypt_local: bool,
-    traffic: Traffic,
+    pub(super) route: Arc<RouteHandle>,
+    session: Arc<Session>,
+    pub(super) traffic: Traffic,
 }
 
 impl PathSender {
-    pub(crate) fn new(
-        id: NodeId,
-        peer_id: NodeId,
+    pub(super) fn attach(
         route: Arc<RouteHandle>,
-        key: watch::Receiver<Option<PathKey>>,
+        session: Arc<Session>,
         traffic: Traffic,
-        encrypt_local: bool,
-    ) -> Self {
-        let mut aes = Aes128Gcm::new(&[0u8; 16].into());
-        if let Some(key) = *key.borrow() {
-            aes = Aes128Gcm::new(&key.key);
-        }
-        Self {
-            id,
-            peer_id,
-            route,
-            key,
-            aes,
-            counter: 1,
-            encrypt_local,
-            traffic,
-        }
-    }
-
-    fn should_encrypt(&self) -> bool {
-        self.encrypt_local || !is_private(self.route.remote())
+    ) -> (Self, PathReceiver) {
+        let sender = Self {
+            route: route.clone(),
+            session: session.clone(),
+            traffic: traffic.clone(),
+        };
+        (
+            sender,
+            PathReceiver {
+                route,
+                session,
+                traffic,
+                roamed: 0,
+            },
+        )
     }
 
     pub(crate) fn tun_mtu(&self) -> u16 {
-        let overhead = if self.should_encrypt() {
-            ENCRYPTED_OVERHEAD
-        } else {
-            PLAINTEXT_OVERHEAD
-        };
-        DEFAULT_UNDERLAY_MTU.saturating_sub(overhead)
+        tun_mtu(DEFAULT_UNDERLAY_MTU, self.route.remote().is_ipv4())
     }
 
-    fn sync_key(&mut self) -> Result<bool> {
-        if !self.key.has_changed()? {
-            return Ok(false);
-        }
-        let Some(key) = *self.key.borrow_and_update() else {
-            bail!("encryption key is not set");
-        };
-        self.aes = Aes128Gcm::new(&key.key);
-        self.counter = 1;
-        Ok(true)
-    }
-
-    pub(crate) async fn send(&mut self, data: Bytes) -> Result<usize> {
-        let sent = self.send_batch(std::slice::from_ref(&data)).await?;
-        Ok(sent)
+    pub(crate) async fn send_control(&mut self, data: Bytes) -> Result<usize> {
+        self.send_frames(INNER_CONTROL, &[data]).await
     }
 
     pub(crate) async fn send_batch(&mut self, data: &[Bytes]) -> Result<usize> {
-        let encrypt = self.should_encrypt();
-        if encrypt {
-            self.sync_key()?;
-        }
-        let key = self.key.borrow().as_ref().copied();
-        let mut packets = Vec::with_capacity(data.len());
-        for data in data {
-            if encrypt {
-                let key = key.ok_or_else(|| anyhow::anyhow!("encryption key is not set"))?;
-                if self.counter >= 0b00011111_11111111_11111111_11111111 {
-                    bail!("counter overflow");
-                }
-                let mut nonce_header = 0b10000000_00000000_00000000_00000000 | self.counter;
-                if self.id > self.peer_id {
-                    nonce_header |= 0b01000000_00000000_00000000_00000000;
-                }
-                if key.index {
-                    nonce_header |= 0b00100000_00000000_00000000_00000000;
-                }
-                let nonce_header = nonce_header.to_be_bytes();
-                let mut nonce = [0u8; 12];
-                nonce[8..].copy_from_slice(&nonce_header);
-                let nonce = Nonce::from_slice(&nonce);
-                let encrypted = self
-                    .aes
-                    .encrypt(nonce, data.as_ref())
-                    .map_err(|_| anyhow::anyhow!("encryption failed"))?;
-                self.counter += 1;
-                let mut packet = BytesMut::with_capacity(nonce_header.len() + encrypted.len());
-                packet.extend_from_slice(&nonce_header);
-                packet.extend_from_slice(&encrypted);
-                self.traffic.mark_sent(data.len());
-                packets.push(packet.freeze());
-            } else {
-                let header = 0b10000000_00000000_00000000_00000000u32.to_be_bytes();
-                let mut packet = BytesMut::with_capacity(header.len() + data.len());
-                packet.extend_from_slice(&header);
-                packet.extend_from_slice(data);
-                self.traffic.mark_sent(data.len());
-                packets.push(packet.freeze());
-            }
-        }
-        self.route.send_batch(&packets).await?;
-        Ok(packets.len())
+        self.send_frames(INNER_TUN_PACKET, data).await
+    }
+
+    async fn send_frames(&self, kind: u8, data: &[Bytes]) -> Result<usize> {
+        let key = self.session.tx();
+        let frames = data
+            .iter()
+            .map(|packet| key.encrypt(kind, packet))
+            .collect::<Result<Vec<_>>>()?;
+        let sent = self.route.send_batch(&frames).await?;
+        self.traffic
+            .mark_sent(data.iter().take(sent).map(Bytes::len).sum());
+        Ok(sent)
     }
 }
 
 pub(crate) struct PathReceiver {
-    route: Arc<RouteHandle>,
-    key: watch::Receiver<Option<PathKey>>,
-    aes: [Aes128Gcm; 2],
-    replay: [ReplayWindow; 2],
+    pub(super) route: Arc<RouteHandle>,
+    session: Arc<Session>,
     traffic: Traffic,
-    pending: VecDeque<Bytes>,
-    encrypt_local: bool,
+    roamed: u64,
 }
 
 impl PathReceiver {
-    pub(crate) fn new(
-        route: Arc<RouteHandle>,
-        key: watch::Receiver<Option<PathKey>>,
-        traffic: Traffic,
-        encrypt_local: bool,
-    ) -> Self {
-        let mut receiver = Self {
-            route,
-            key,
-            aes: [
-                Aes128Gcm::new(&[0u8; 16].into()),
-                Aes128Gcm::new(&[0u8; 16].into()),
-            ],
-            replay: [ReplayWindow::new(), ReplayWindow::new()],
-            traffic,
-            pending: VecDeque::new(),
-            encrypt_local,
-        };
-        if let Some(key) = *receiver.key.borrow() {
-            receiver.aes[usize::from(key.index)] = Aes128Gcm::new(&key.key);
-        }
-        receiver
+    pub(crate) fn peer_cert(&self) -> Arc<Certificate> {
+        self.session.peer_cert()
     }
 
-    fn sync_key(&mut self) -> Result<()> {
-        if self.key.has_changed()?
-            && let Some(key) = *self.key.borrow_and_update()
+    pub(super) fn take_roamed(&mut self) -> u64 {
+        std::mem::take(&mut self.roamed)
+    }
+
+    fn split_frame(data: &[u8]) -> Result<(u32, &[u8], &[u8])> {
+        ensure!(data.len() >= DATA_OVERHEAD as usize, "short data frame");
+        let (header, ciphertext) = data.split_at(DATA_FRAME_HEADER);
+        ensure!(
+            header[0] == (0x80 | (DATA_FRAME_VERSION & 0x3f)),
+            "unsupported data frame version"
+        );
+        let epoch = u32::from_be_bytes([0, header[1], header[2], header[3]]);
+        Ok((epoch, header, ciphertext))
+    }
+
+    async fn decrypt(
+        &mut self,
+        data: Bytes,
+        socket: usize,
+        source: SocketAddr,
+    ) -> Result<InnerFrame> {
+        let (epoch, header, ciphertext) = Self::split_frame(&data)?;
+        let ((frame, newest), received) = self.session.receive(
+            epoch,
+            &self.traffic,
+            data.len() - DATA_OVERHEAD as usize,
+            |key| key.decrypt(header, ciphertext),
+        )?;
+        if received.can_roam()
+            && newest
+            && (socket != self.route.socket_idx() || source != self.route.remote())
         {
-            let index = usize::from(key.index);
-            self.aes[index] = Aes128Gcm::new(&key.key);
-            self.replay[index].reset();
+            self.route.roam(socket, source).await?;
+            self.roamed += 1;
         }
-        Ok(())
+        Ok(frame)
     }
 
-    fn decrypt(&mut self, data: Bytes) -> Result<Bytes> {
-        if data.len() < 4 {
-            bail!("received packet is too short");
-        }
-        let counter = u32::from_be_bytes([data[0], data[1], data[2], data[3]])
-            & 0b00011111_11111111_11111111_11111111;
-        if counter == 0 {
-            if self.encrypt_local || !is_private(self.route.remote()) {
-                bail!("received unexpected unencrypted packet");
-            }
-            self.traffic.mark_received(data.len() - 4);
-            return Ok(data.slice(4..));
-        }
-        let index = usize::from((data[0] >> 5) & 1 == 1);
-        let mut nonce = [0u8; 12];
-        nonce[8..].copy_from_slice(&data[0..4]);
-        let nonce = Nonce::from_slice(&nonce);
-        let decrypted = self.aes[index]
-            .decrypt(nonce, &data[4..])
-            .map_err(|_| anyhow::anyhow!("decryption failed"))?;
-        if !self.replay[index].check(counter) {
-            bail!("received replayed or stale packet");
-        }
-        self.traffic.mark_received(decrypted.len());
-        Ok(Bytes::from(decrypted))
+    pub(crate) async fn recv_batch(&mut self) -> Result<Vec<InnerFrame>> {
+        let packets = self.route.recv_batch_with_source().await?;
+        Ok(self.authenticate(packets).await)
     }
 
-    pub(crate) async fn recv(&mut self) -> Result<(Bytes, std::net::SocketAddr)> {
-        if let Some(packet) = self.pending.pop_front() {
-            return Ok((packet, self.route.remote()));
-        }
-        let mut batch = self.recv_batch().await?;
-        if batch.is_empty() {
-            bail!("empty batch");
-        }
-        let first = batch.remove(0);
-        self.pending.extend(batch);
-        Ok((first, self.route.remote()))
-    }
-
-    pub(crate) async fn recv_batch(&mut self) -> Result<Vec<Bytes>> {
-        let packets = self.route.recv_batch().await.map_err(|err| {
-            if err.kind() == std::io::ErrorKind::BrokenPipe {
-                anyhow::Error::new(crate::errors::CryonetError::ChannelClosed)
-            } else {
-                anyhow::Error::from(err)
-            }
-        })?;
-        self.sync_key()?;
+    pub(super) async fn authenticate(
+        &mut self,
+        packets: Vec<(Bytes, usize, SocketAddr)>,
+    ) -> Vec<InnerFrame> {
         let mut out = Vec::with_capacity(packets.len());
-        for packet in packets {
-            match self.decrypt(packet) {
+        for (packet, socket, source) in packets {
+            match self.decrypt(packet, socket, source).await {
                 Ok(packet) => out.push(packet),
                 Err(err) => debug!("dropping invalid data packet: {err}"),
             }
         }
-        Ok(out)
+        out
     }
 }
 
-fn is_private(addr: std::net::SocketAddr) -> bool {
-    match addr.ip() {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
-        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local(),
-    }
-}
-
+#[derive(Default)]
 struct ReplayWindow {
-    max: u32,
-    bitmap: [u64; 16],
+    highest: Option<u64>,
+    bitmap: [u64; 32],
 }
 
 impl ReplayWindow {
-    fn new() -> Self {
-        Self {
-            max: 0,
-            bitmap: [0; 16],
-        }
-    }
-
-    fn reset(&mut self) {
-        self.max = 0;
-        self.bitmap.fill(0);
-    }
-
-    fn check(&mut self, counter: u32) -> bool {
-        if counter > self.max {
-            let shift = (counter - self.max) as usize;
-            if shift >= 1024 {
-                self.bitmap.fill(0);
-            } else {
-                self.shift(shift);
-            }
-            self.max = counter;
+    fn accept(&mut self, nonce: u64) -> bool {
+        let Some(highest) = self.highest else {
+            self.highest = Some(nonce);
+            self.bitmap[0] = 1;
+            return true;
+        };
+        if nonce > highest {
+            let shift = (nonce - highest) as usize;
+            self.shift(shift);
+            self.highest = Some(nonce);
             self.bitmap[0] |= 1;
             return true;
         }
-        let diff = (self.max - counter) as usize;
-        if diff >= 1024 {
+        let distance = (highest - nonce) as usize;
+        if distance >= 2048 {
             return false;
         }
-        let word = diff / 64;
-        let bit = diff % 64;
+        let word = distance / 64;
+        let bit = distance % 64;
         if self.bitmap[word] & (1 << bit) != 0 {
             return false;
         }
@@ -348,20 +383,18 @@ impl ReplayWindow {
     }
 
     fn shift(&mut self, shift: usize) {
-        if shift == 0 {
+        if shift >= 2048 {
+            self.bitmap.fill(0);
             return;
         }
-        let word_shift = shift / 64;
-        let bit_shift = shift % 64;
-        let mut next = [0u64; 16];
-        for (i, slot) in next.iter_mut().enumerate() {
-            if i < word_shift {
-                continue;
-            }
-            let source = i - word_shift;
-            *slot = self.bitmap[source] << bit_shift;
-            if bit_shift != 0 && source > 0 {
-                *slot |= self.bitmap[source - 1] >> (64 - bit_shift);
+        let words = shift / 64;
+        let bits = shift % 64;
+        let mut next = [0; 32];
+        for (index, word) in next.iter_mut().enumerate().skip(words) {
+            let source = index - words;
+            *word = self.bitmap[source] << bits;
+            if bits != 0 && source > 0 {
+                *word |= self.bitmap[source - 1] >> (64 - bits);
             }
         }
         self.bitmap = next;
@@ -369,129 +402,4 @@ impl ReplayWindow {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::ReplayWindow;
-
-    #[test]
-    fn replay_window_rejects_duplicates() {
-        let mut w = ReplayWindow::new();
-        assert!(w.check(1));
-        assert!(!w.check(1));
-        assert!(w.check(2));
-        assert!(w.check(100));
-        assert!(!w.check(100));
-        assert!(w.check(50));
-    }
-
-    #[test]
-    fn replay_window_accepts_large_jump() {
-        let mut w = ReplayWindow::new();
-        assert!(w.check(1));
-        assert!(w.check(10000));
-        assert!(!w.check(1));
-    }
-}
-
-#[cfg(test)]
-mod encrypted_tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use crate::transport::{Transport, TransportConfig};
-    use bytes::Bytes;
-
-    use crate::fullmesh::session::Session;
-
-    #[tokio::test]
-    async fn encrypted_route_roundtrip() {
-        let config = TransportConfig {
-            include_loopback: true,
-            ..Default::default()
-        };
-        let a = Transport::gather(config.clone()).await.unwrap();
-        let b = Transport::gather(config).await.unwrap();
-        let a_candidate = a.candidates()[0].clone();
-        let b_candidate = b.candidates()[0].clone();
-        let route_a = Arc::new(
-            a.open_route(a_candidate.id, b_candidate.address)
-                .await
-                .unwrap(),
-        );
-        let route_b = Arc::new(
-            b.open_route(b_candidate.id, a_candidate.address)
-                .await
-                .unwrap(),
-        );
-        let mut session_a = Session::new(1);
-        let mut session_b = Session::new(1);
-        session_a.derive(session_b.public_key()).unwrap();
-        session_b.derive(session_a.public_key()).unwrap();
-        let (mut sender, _, _) = session_a.attachment(1, 2, route_a, true);
-        let (_, mut receiver, _) = session_b.attachment(2, 1, route_b, true);
-        sender.send(Bytes::from_static(b"hello")).await.unwrap();
-        let packets = tokio::time::timeout(Duration::from_secs(2), receiver.recv_batch())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(packets, vec![Bytes::from_static(b"hello")]);
-    }
-}
-
-#[cfg(test)]
-mod plaintext_tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use crate::transport::{Transport, TransportConfig};
-    use bytes::Bytes;
-
-    use crate::fullmesh::session::Session;
-
-    #[tokio::test]
-    async fn plaintext_route_roundtrip_for_private_peer() {
-        let config = TransportConfig {
-            include_loopback: true,
-            ..Default::default()
-        };
-        let a = Transport::gather(config.clone()).await.unwrap();
-        let b = Transport::gather(config).await.unwrap();
-        let a_candidate = a.candidates()[0].clone();
-        let b_candidate = b.candidates()[0].clone();
-        let route_a = Arc::new(
-            a.open_route(a_candidate.id, b_candidate.address)
-                .await
-                .unwrap(),
-        );
-        let route_b = Arc::new(
-            b.open_route(b_candidate.id, a_candidate.address)
-                .await
-                .unwrap(),
-        );
-        let mut session_a = Session::new(1);
-        let mut session_b = Session::new(1);
-        session_a.derive(session_b.public_key()).unwrap();
-        session_b.derive(session_a.public_key()).unwrap();
-        let (mut sender, _, _) = session_a.attachment(1, 2, route_a, false);
-        let (_, mut receiver, _) = session_b.attachment(2, 1, route_b, false);
-        sender.send(Bytes::from_static(b"hello")).await.unwrap();
-        let packets = tokio::time::timeout(Duration::from_secs(2), receiver.recv_batch())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(packets, vec![Bytes::from_static(b"hello")]);
-    }
-}
-
-#[cfg(test)]
-mod private_tests {
-    use super::is_private;
-
-    #[test]
-    fn private_address_detection() {
-        assert!(is_private("192.168.1.1:1".parse().unwrap()));
-        assert!(is_private("10.0.0.1:1".parse().unwrap()));
-        assert!(is_private("127.0.0.1:1".parse().unwrap()));
-        assert!(!is_private("8.8.8.8:1".parse().unwrap()));
-        assert!(!is_private("[2001:4860:4860::8888]:1".parse().unwrap()));
-    }
-}
+mod tests;
