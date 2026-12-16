@@ -38,6 +38,7 @@ jobs:
           sudo DURATION=2 timeout --kill-after=10 300 test/run-netns.sh test/bw_nat_2node.sh
           sudo timeout --kill-after=10 240 test/run-netns.sh test/ip_change_netns.sh
           sudo UNDERLAY_MTU=1400 timeout --kill-after=10 120 test/run-netns.sh test/pmtu_netns.sh
+          sudo timeout --kill-after=10 180 test/run-netns.sh test/dual_stack_netns.sh
           sudo N=5 HOLD=5 STABLE=4 MAX_WAIT=120 timeout --kill-after=10 300 test/run-netns.sh test/control_plane_netns.sh
           sudo timeout --kill-after=10 120 test/run-netns.sh test/auth_netns.sh
           sudo timeout --kill-after=10 120 test/run-netns.sh test/identity_reload_netns.sh
