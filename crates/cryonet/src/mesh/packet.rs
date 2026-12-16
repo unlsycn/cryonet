@@ -21,6 +21,14 @@ pub(crate) enum PacketPayload {
 }
 
 impl PacketPayload {
+    pub(crate) fn into_payload<T: Payload>(self) -> Option<T> {
+        let payload: Box<dyn Any> = match self {
+            Self::Payload(payload) | Self::Reliable { payload, .. } => payload,
+            Self::Ack { .. } => return None,
+        };
+        payload.downcast::<T>().ok().map(|value| *value)
+    }
+
     pub(crate) fn as_payload(&self) -> Option<&dyn Payload> {
         match self {
             PacketPayload::Payload(payload) | PacketPayload::Reliable { payload, .. } => {
@@ -47,45 +55,40 @@ mod tests {
         value: u32,
     }
 
-    fn roundtrip(payload: PacketPayload) -> PacketPayload {
+    fn roundtrip(payload: PacketPayload) -> Packet {
         let packet = Packet {
             src: 1,
             dst: 2,
             ttl: 16,
             payload,
         };
-        let json = serde_json::to_string(&packet).unwrap();
-        serde_json::from_str::<Packet>(&json).unwrap().payload
+        let bytes = rmp_serde::to_vec_named(&packet).unwrap();
+        rmp_serde::from_slice(&bytes).unwrap()
     }
 
     #[test]
-    fn packet_payload_roundtrips_through_json() {
-        let PacketPayload::Payload(payload) =
-            roundtrip(PacketPayload::Payload(Box::new(SerdeTestPayload {
-                value: 1,
-            })))
-        else {
-            panic!("expected payload");
-        };
-        let payload = (payload.as_ref() as &dyn Any)
-            .downcast_ref::<SerdeTestPayload>()
-            .unwrap();
+    fn packet_payload_roundtrips_through_messagepack() {
+        let packet = roundtrip(PacketPayload::Payload(Box::new(SerdeTestPayload {
+            value: 1,
+        })));
+        assert_eq!(packet.src, 1);
+        assert_eq!(packet.dst, 2);
+        let payload = packet.payload.into_payload::<SerdeTestPayload>().unwrap();
         assert_eq!(payload.value, 1);
 
-        let PacketPayload::Reliable { seq, payload } = roundtrip(PacketPayload::Reliable {
+        let packet = roundtrip(PacketPayload::Reliable {
             seq: 42,
             payload: Box::new(SerdeTestPayload { value: 2 }),
-        }) else {
-            panic!("expected reliable payload");
-        };
-        assert_eq!(seq, 42);
-        let payload = (payload.as_ref() as &dyn Any)
-            .downcast_ref::<SerdeTestPayload>()
-            .unwrap();
+        });
+        assert!(matches!(
+            packet.payload,
+            PacketPayload::Reliable { seq: 42, .. }
+        ));
+        let payload = packet.payload.into_payload::<SerdeTestPayload>().unwrap();
         assert_eq!(payload.value, 2);
 
         assert!(matches!(
-            roundtrip(PacketPayload::Ack { seq: 7 }),
+            roundtrip(PacketPayload::Ack { seq: 7 }).payload,
             PacketPayload::Ack { seq: 7 }
         ));
     }
