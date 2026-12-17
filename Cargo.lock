@@ -547,7 +547,6 @@ dependencies = [
  "humantime",
  "serde_json",
  "tempfile",
- "tokio",
  "zeroize",
 ]
 
@@ -613,7 +612,6 @@ dependencies = [
  "anyhow",
  "clap",
  "cryonet-uapi",
- "serde_json",
  "tempfile",
 ]
 
@@ -623,6 +621,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "socket2",
 ]
 
 [[package]]

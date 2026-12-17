@@ -3,16 +3,19 @@
 import json
 import socket
 import sys
-from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 
 def query(path, request):
-    with TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as ctl:
-        ctl.bind(f"{tmp}/client")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as ctl:
         ctl.settimeout(1)
-        ctl.sendto(json.dumps(request).encode(), str(path))
-        return json.loads(ctl.recv(1 << 20))[request + "Response"]
+        ctl.connect(str(path))
+        ctl.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+        with ctl.makefile("rb") as response:
+            line = response.readline((1 << 20) + 1)
+        if not line.endswith(b"\n"):
+            raise OSError("incomplete or oversized UAPI response")
+        return json.loads(line)[request + "Response"]
 
 
 def candidate(peer):

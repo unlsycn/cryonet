@@ -251,7 +251,7 @@ async fn run(args: Args) -> Result<()> {
         );
         (addr, state)
     });
-    let _uapi = Uapi::new(
+    Uapi::start(
         mesh.clone(),
         igp,
         fm,

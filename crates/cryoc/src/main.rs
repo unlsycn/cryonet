@@ -3,7 +3,8 @@ mod cert;
 use std::{
     collections::HashMap,
     env::var,
-    path::PathBuf,
+    io::ErrorKind,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -13,10 +14,8 @@ use clap_num::maybe_hex;
 use cryonet_cert::format_node_id;
 use cryonet_uapi::{
     ConnState, CryonetUapi, DaemonInfo, FullMeshStatus, IgpRoute, IgpStatus, LinkInfo, NodeId,
-    NodeInfo, NodeName, ServerInfo, Stats,
+    NodeInfo, NodeName, ServerInfo, Stats, transport,
 };
-use tempfile::tempdir;
-use tokio::net::UnixDatagram;
 
 fn format_state(state: ConnState) -> &'static str {
     match state {
@@ -82,25 +81,24 @@ fn node_label(names: &HashMap<NodeId, String>, node: NodeId) -> String {
     }
 }
 
-async fn send_request(socket: &UnixDatagram, request: CryonetUapi) -> Result<CryonetUapi> {
+fn send_request(path: &Path, request: CryonetUapi) -> Result<CryonetUapi> {
     let timeout = match request {
         CryonetUapi::Ping(_) => Duration::from_secs(65),
         _ => Duration::from_secs(10),
     };
-    socket.send(&serde_json::to_vec(&request)?).await?;
-    let mut buf = vec![0u8; 1 << 20];
-    let len = tokio::time::timeout(timeout, socket.recv(&mut buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for a response from the daemon"))??;
-    match serde_json::from_slice(&buf[..len])? {
-        CryonetUapi::Error(message) => bail!("{message}"),
-        response => Ok(response),
+    match transport::request(path, &request, timeout) {
+        Ok(CryonetUapi::Error(message)) => bail!("{message}"),
+        Ok(response) => Ok(response),
+        Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+            bail!("timed out waiting for a response from the daemon")
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
 // Names are optional labels. If lookup fails, show the result with node IDs.
-async fn fetch_names(socket: &UnixDatagram) -> HashMap<NodeId, String> {
-    match send_request(socket, CryonetUapi::GetNodeNames).await {
+fn fetch_names(path: &Path) -> HashMap<NodeId, String> {
+    match send_request(path, CryonetUapi::GetNodeNames) {
         Ok(CryonetUapi::GetNodeNamesResponse(entries)) => entries
             .into_iter()
             .map(|NodeName(id, name)| (id, name))
@@ -667,8 +665,7 @@ fn resolve_ctl_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
     )
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
     let request = match args.subcommand {
         Subcommand::Cert(command) => return cert::run(command),
@@ -684,25 +681,22 @@ async fn main() -> Result<()> {
         Subcommand::Ping { node_id } => CryonetUapi::Ping(node_id),
     };
     let ctl_path = resolve_ctl_path(args.ctl_path)?;
-    let dir = tempdir()?;
-    let socket = UnixDatagram::bind(dir.path().join("cryonetc"))?;
-    socket.connect(ctl_path)?;
     let time = Instant::now();
-    let response = send_request(&socket, request).await?;
+    let response = send_request(&ctl_path, request)?;
     match response {
-        CryonetUapi::GetLinksResponse(links) => print_links(links, &fetch_names(&socket).await),
-        CryonetUapi::GetRoutesResponse(routes) => print_routes(routes, &fetch_names(&socket).await),
+        CryonetUapi::GetLinksResponse(links) => print_links(links, &fetch_names(&ctl_path)),
+        CryonetUapi::GetRoutesResponse(routes) => print_routes(routes, &fetch_names(&ctl_path)),
         CryonetUapi::GetIgpRoutesResponse(routes) => {
-            print_igp_routes(routes, &fetch_names(&socket).await)
+            print_igp_routes(routes, &fetch_names(&ctl_path))
         }
         CryonetUapi::GetIgpStatusResponse(status) => {
-            print_igp_status(status, &fetch_names(&socket).await)
+            print_igp_status(status, &fetch_names(&ctl_path))
         }
         CryonetUapi::GetFullMeshPeersResponse(status) => {
             let names = if status.pending.is_empty() {
                 HashMap::new()
             } else {
-                fetch_names(&socket).await
+                fetch_names(&ctl_path)
             };
             print_full_mesh_peers(status, &names);
         }
@@ -711,8 +705,7 @@ async fn main() -> Result<()> {
             let mut cursor = first.next;
             while let Some(after) = cursor {
                 let request = CryonetUapi::GetNodes { after: Some(after) };
-                let CryonetUapi::GetNodesResponse(page) = send_request(&socket, request).await?
-                else {
+                let CryonetUapi::GetNodesResponse(page) = send_request(&ctl_path, request)? else {
                     bail!("expected another page of nodes");
                 };
                 nodes.extend(page.nodes);
@@ -720,9 +713,7 @@ async fn main() -> Result<()> {
             }
             print_nodes(nodes);
         }
-        CryonetUapi::GetServersResponse(servers) => {
-            print_servers(servers, &fetch_names(&socket).await)
-        }
+        CryonetUapi::GetServersResponse(servers) => print_servers(servers, &fetch_names(&ctl_path)),
         CryonetUapi::GetInfoResponse(info) => print_info(info),
         CryonetUapi::GetStatsResponse(stats) => print_stats(stats),
         CryonetUapi::Pong => {

@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 pub const UAPI_VERSION: u32 = 2;
 pub const DEFAULT_ECHO_INTERVAL_MS: u64 = 2_000;
 
+#[cfg(unix)]
+pub mod transport;
+
 pub type NodeId = u64;
 
 pub mod node_id_serde {

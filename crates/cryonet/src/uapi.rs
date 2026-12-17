@@ -1,9 +1,9 @@
 use std::{
     any::Any,
+    cell::RefCell,
     collections::HashMap,
-    io,
-    path::{Path, PathBuf},
-    time::{Duration, Instant as StdInstant},
+    path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -12,20 +12,24 @@ use crate::{
     mesh::{
         MeshHandle,
         igp::IgpHandle,
-        packet::{Packet, Payload},
+        packet::{NodeId, Packet, Payload},
     },
 };
-use anyhow::{Error, Result};
-use cryonet_uapi::{CryonetUapi, DaemonInfo, FullMeshStats, Stats};
-use sactor::sactor;
+use anyhow::{Result, anyhow};
+use cryonet_uapi::{
+    CryonetUapi, DaemonInfo, FullMeshStats, Stats,
+    transport::{self, MAX_REQUEST, MAX_RESPONSE},
+};
+use futures::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs::{create_dir_all, remove_file},
-    net::UnixDatagram,
-    sync::mpsc,
-    time::{Instant, Interval, interval},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Interest},
+    net::{UnixListener, UnixStream},
+    sync::{mpsc, oneshot},
+    time::timeout,
 };
-use tracing::{debug, error};
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 pub(crate) async fn collect_stats(
@@ -42,24 +46,20 @@ pub(crate) async fn collect_stats(
     })
 }
 
-pub(crate) struct Uapi {
-    handle: UapiHandle,
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CLIENTS: usize = 128;
 
+pub(crate) struct Uapi {
     mesh: MeshHandle,
     igp: IgpHandle,
     fm: FullMeshHandle,
     mgr: ConnManagerHandle,
     info: DaemonInfo,
     identities: IdentityStore,
-    started_at: StdInstant,
+    started_at: Instant,
 
-    socket: UnixDatagram,
-    buf: [u8; 1024],
-    packet_rx: mpsc::Receiver<Packet>,
-    gc_ticker: Interval,
     ping_timeout: Duration,
-
-    ping: HashMap<Uuid, (PathBuf, Instant)>,
+    pings: RefCell<HashMap<(NodeId, Uuid), oneshot::Sender<()>>>,
 }
 
 #[typetag::serde]
@@ -70,27 +70,26 @@ enum UapiPayload {
     Pong(Uuid),
 }
 
-#[sactor(pub(crate))]
 impl Uapi {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn new(
+    pub(crate) async fn start(
         mesh: MeshHandle,
         igp: IgpHandle,
         fm: FullMeshHandle,
         mgr: ConnManagerHandle,
         info: DaemonInfo,
-        started_at: StdInstant,
+        started_at: Instant,
         path: PathBuf,
         timing: crate::config::Timing,
         identities: IdentityStore,
-    ) -> Result<UapiHandle> {
+    ) -> Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             create_dir_all(parent).await?;
         }
         let _ = remove_file(&path).await;
-        let socket = UnixDatagram::bind(path)?;
+        let listener = UnixListener::bind(path)?;
         let packet_rx = mesh
             .add_dispatchee(Box::new(|packet| {
                 packet
@@ -99,8 +98,7 @@ impl Uapi {
                     .is_some_and(|payload| (payload as &dyn Any).is::<UapiPayload>())
             }))
             .await?;
-        let (future, uapi) = Uapi::run(move |handle| Uapi {
-            handle,
+        let uapi = Self {
             mesh,
             igp,
             fm,
@@ -108,93 +106,98 @@ impl Uapi {
             info,
             identities,
             started_at,
-            socket,
-            buf: [0u8; 1024],
-            packet_rx,
-            gc_ticker: interval(timing.hard_timeout()),
             ping_timeout: timing.hard_timeout() * 2,
-            ping: HashMap::new(),
-        });
-        tokio::task::spawn_local(future);
-        Ok(uapi)
-    }
-
-    #[select]
-    fn select(&mut self) -> Vec<Selection<'_>> {
-        vec![
-            selection!(self.packet_rx.recv().await, handle_packet, it => it),
-            selection!(self.socket.recv_from(&mut self.buf).await, handle_message, it => it),
-            selection!(self.gc_ticker.tick().await, gc),
-        ]
-    }
-
-    #[no_reply]
-    async fn handle_packet(&mut self, packet: Option<Packet>) -> Result<()> {
-        let Some(packet) = packet else {
-            self.handle.stop();
-            return Ok(());
+            pings: RefCell::default(),
         };
-        let src = packet.src;
-        let uapi_payload = packet
-            .payload
-            .as_payload()
-            .and_then(|payload| (payload as &dyn Any).downcast_ref::<UapiPayload>())
-            .unwrap();
-        use UapiPayload::*;
-        match uapi_payload {
-            Ping(uuid) => {
-                self.mesh.send_packet(src, Box::new(Pong(*uuid))).await?;
-            }
-            Pong(uuid) => {
-                if let Some((path, _)) = self.ping.remove(uuid) {
-                    self.reply(&path, &CryonetUapi::Pong).await?;
-                } else {
-                    debug!("Received unexpected pong with uuid {uuid}, dropping");
+        tokio::task::spawn_local(uapi.serve(listener, packet_rx));
+        Ok(())
+    }
+
+    async fn serve(self, listener: UnixListener, mut packets: mpsc::Receiver<Packet>) {
+        let mut clients = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept(), if clients.len() < MAX_CLIENTS => match accepted {
+                    Ok((stream, _)) => clients.push(self.handle(stream)),
+                    Err(err) => warn!("UAPI accept failed: {err}"),
+                },
+                result = clients.next(), if !clients.is_empty() => {
+                    if let Some(Err(err)) = result {
+                        debug!("UAPI client disconnected: {err:#}");
+                    }
+                }
+                packet = packets.recv() => {
+                    let Some(packet) = packet else { break };
+                    if let Err(err) = self.handle_packet(packet).await {
+                        debug!("UAPI control packet failed: {err:#}");
+                    }
                 }
             }
         }
-        Ok(())
     }
 
-    #[no_reply]
-    async fn handle_message(
-        &mut self,
-        result: io::Result<(usize, tokio::net::unix::SocketAddr)>,
-    ) -> Result<()> {
-        let (len, addr) = result?;
-        let Some(path) = addr.as_pathname() else {
-            error!("Received uapi message from non-path address, dropping");
-            return Ok(());
-        };
-        let path = path.to_owned();
-        let cmd: CryonetUapi = match serde_json::from_slice(&self.buf[..len]) {
-            Ok(cmd) => cmd,
-            Err(err) => {
-                self.reply(
-                    &path,
-                    &CryonetUapi::Error(format!("invalid request: {err}")),
-                )
-                .await?;
-                return Ok(());
-            }
-        };
-        match self.dispatch_message(cmd, &path).await {
-            Ok(Some(response)) => self.reply(&path, &response).await?,
-            Ok(None) => {}
-            Err(err) => {
-                self.reply(&path, &CryonetUapi::Error(format!("{err:#}")))
+    async fn handle_packet(&self, packet: Packet) -> Result<()> {
+        let src = packet.src;
+        match packet.payload.into_payload::<UapiPayload>() {
+            Some(UapiPayload::Ping(id)) => {
+                self.mesh
+                    .send_packet(src, Box::new(UapiPayload::Pong(id)))
                     .await?;
             }
+            Some(UapiPayload::Pong(id)) => {
+                if let Some(reply) = self.pings.borrow_mut().remove(&(src, id)) {
+                    let _ = reply.send(());
+                }
+            }
+            None => {}
         }
         Ok(())
     }
 
-    #[skip]
-    async fn dispatch_message(
-        &mut self,
-        cmd: CryonetUapi,
-        path: &Path,
-    ) -> Result<Option<CryonetUapi>> {
+    async fn handle(&self, mut stream: UnixStream) -> Result<()> {
+        let mut request = Vec::new();
+        let mut reader = BufReader::new((&mut stream).take(MAX_REQUEST as u64 + 1));
+        timeout(IO_TIMEOUT, reader.read_until(b'\n', &mut request)).await??;
+        let result = match transport::decode(&request, MAX_REQUEST) {
+            Ok(CryonetUapi::Ping(dst)) => self.ping(dst, &mut stream).await,
+            Ok(cmd) => timeout(IO_TIMEOUT, self.dispatch(cmd)).await?,
+            Err(err) => Err(anyhow!("invalid request: {err}")),
+        };
+        let response = result.and_then(|msg| Ok(transport::encode(&msg, MAX_RESPONSE)?));
+        let line = match response {
+            Ok(line) => line,
+            Err(err) => transport::encode(&CryonetUapi::Error(format!("{err:#}")), MAX_RESPONSE)?,
+        };
+        timeout(IO_TIMEOUT, stream.write_all(&line)).await??;
+        Ok(())
+    }
+
+    async fn ping(&self, dst: NodeId, stream: &mut UnixStream) -> Result<CryonetUapi> {
+        let id = Uuid::new_v4();
+        let (tx, mut rx) = oneshot::channel();
+        self.pings.borrow_mut().insert((dst, id), tx);
+        let wait = async {
+            self.mesh
+                .send_packet(dst, Box::new(UapiPayload::Ping(id)))
+                .await?;
+            tokio::select! {
+                result = &mut rx => result?,
+                _ = stream.read_u8() => {
+                    // A half-close still permits the client to read the reply.
+                    if stream.ready(Interest::WRITABLE).await?.is_write_closed() {
+                        anyhow::bail!("ping client disconnected");
+                    }
+                    rx.await?;
+                }
+            }
+            Ok(CryonetUapi::Pong)
+        };
+        let result = timeout(self.ping_timeout, wait).await;
+        self.pings.borrow_mut().remove(&(dst, id));
+        result.unwrap_or_else(|_| Err(anyhow!("ping timed out")))
+    }
+
+    async fn dispatch(&self, cmd: CryonetUapi) -> Result<CryonetUapi> {
         use CryonetUapi::*;
         let response = match cmd {
             GetLinks => GetLinksResponse(self.mesh.get_links().await?),
@@ -231,49 +234,8 @@ impl Uapi {
                 )
                 .await?,
             ),
-            Ping(dst) => {
-                let uuid = Uuid::new_v4();
-                self.mesh
-                    .send_packet(dst, Box::new(UapiPayload::Ping(uuid)))
-                    .await?;
-                self.ping.insert(uuid, (path.to_owned(), Instant::now()));
-                return Ok(None);
-            }
             other => Error(format!("unexpected request: {other:?}")),
         };
-        Ok(Some(response))
-    }
-
-    #[skip]
-    async fn reply(&self, path: &Path, response: &CryonetUapi) -> Result<()> {
-        let bytes = serde_json::to_vec(response)?;
-        self.socket.send_to(&bytes, path).await?;
-        Ok(())
-    }
-
-    #[no_reply]
-    async fn gc(&mut self) -> Result<()> {
-        let now = Instant::now();
-        let ping_timeout = self.ping_timeout;
-        let mut expired = Vec::new();
-        self.ping.retain(|uuid, (path, instant)| {
-            if now.duration_since(*instant) > ping_timeout {
-                debug!("Removing expired ping with uuid {uuid}, sent at {instant:?}");
-                expired.push(path.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for path in expired {
-            self.reply(&path, &CryonetUapi::Error("ping timed out".to_owned()))
-                .await?;
-        }
-        Ok(())
-    }
-
-    #[handle_error]
-    fn handle_error(&mut self, err: &Error) {
-        error!("Error: {err:?}");
+        Ok(response)
     }
 }

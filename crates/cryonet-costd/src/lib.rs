@@ -4,18 +4,15 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt, chown},
-        net::UnixDatagram,
-    },
+    os::unix::fs::{MetadataExt, PermissionsExt, chown},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use cryonet_uapi::{CryonetUapi, FullMeshStatus, PeerInfo};
-use tempfile::{NamedTempFile, tempdir};
+use cryonet_uapi::{CryonetUapi, FullMeshStatus, PeerInfo, transport};
+use tempfile::NamedTempFile;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CostConfig {
@@ -241,15 +238,7 @@ impl BirdConfigPublisher {
 }
 
 pub fn poll_peers(socket_path: &Path, timeout: Duration) -> Result<FullMeshStatus> {
-    let dir = tempdir()?;
-    let socket = UnixDatagram::bind(dir.path().join("costd"))?;
-    socket.set_read_timeout(Some(timeout))?;
-    socket.set_write_timeout(Some(timeout))?;
-    socket.connect(socket_path)?;
-    socket.send(&serde_json::to_vec(&CryonetUapi::GetFullMeshPeers)?)?;
-    let mut buffer = vec![0; 1 << 20];
-    let length = socket.recv(&mut buffer)?;
-    match serde_json::from_slice(&buffer[..length])? {
+    match transport::request(socket_path, &CryonetUapi::GetFullMeshPeers, timeout)? {
         CryonetUapi::GetFullMeshPeersResponse(status) => {
             ensure!(
                 status.echo_interval_ms > 0
