@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Two-node control-plane RTT: WebSocket mesh + IGP/registry, no TUN/ICE.
+# Measure control-plane RTT between two nodes over their WebSocket link.
 # Run as root: sudo test/run-netns.sh test/latency_control_netns.sh
 set -u
 

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Control-plane-only scale test: no TUN, no full mesh, no ICE.
-# Nodes talk only over the WebSocket mesh (IGP + registry).
+# Measure IGP convergence over WebSocket links with UDP candidates disabled.
 # Run as root:  sudo env N=50 DELAY=50ms LOSS=1% test/run-netns.sh test/control_plane_netns.sh
 #
 # Env: N, TOPO=star|tree|hubs, HUBS (hub count), MODE=all|one (leaf attachment),

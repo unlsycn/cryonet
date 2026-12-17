@@ -3,7 +3,7 @@ use std::{env::var, net::SocketAddr, path::PathBuf, rc::Rc, str::FromStr, sync::
 
 use crate::{
     connection::{ConnManager, IdentityFiles, IdentityStore},
-    fullmesh::{FullMesh, registry::Registry, tun::TunManager},
+    fullmesh::{FullMesh, tun::TunManager},
     mesh::{Mesh, igp::Igp},
 };
 use anyhow::{Result, bail};
@@ -217,11 +217,9 @@ async fn run(args: Args) -> Result<()> {
         ..Default::default()
     };
     drop(local);
-    let registry = Registry::new(id, mesh.clone(), identities.clone(), timing).await?;
     let fm = FullMesh::new(
         id,
         mesh.clone(),
-        registry.clone(),
         dm,
         transport_config.clone(),
         pmtu,
@@ -247,7 +245,6 @@ async fn run(args: Args) -> Result<()> {
             mesh.clone(),
             igp.clone(),
             fm.clone(),
-            registry.clone(),
             info.clone(),
             started_at,
             identities.clone(),
@@ -258,7 +255,6 @@ async fn run(args: Args) -> Result<()> {
         mesh.clone(),
         igp,
         fm,
-        registry,
         mgr,
         info,
         started_at,

@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow, ensure};
-use cryonet_uapi::{ConnState, PeerInfo, PendingPeer};
+use cryonet_uapi::{ConnState, NodeInfo, PeerInfo, PendingPeer};
 use nix::{sys::time::TimeValLike, time::ClockId};
 use tracing::{debug, warn};
 
@@ -106,7 +106,9 @@ struct Challenge {
 /// connection generation, which can repeat when the initiator restarts.
 pub(super) struct Peer {
     pub id: NodeId,
-    pub desired: bool,
+    // Display only. Authorization always uses a live, verified certificate.
+    pub name: Option<String>,
+    desired: bool,
     initiator: bool,
     active: ActiveSlot,
     retired: TrafficTotals,
@@ -127,6 +129,7 @@ impl Peer {
         let now = Instant::now();
         Self {
             id,
+            name: None,
             desired: false,
             initiator: is_initiator(me, id),
             active: ActiveSlot::Down,
@@ -144,18 +147,29 @@ impl Peer {
         }
     }
 
+    pub fn set_desired(&mut self, desired: bool) {
+        if desired && !self.desired {
+            self.next_request = Instant::now();
+            self.backoff = Duration::ZERO;
+            if matches!(self.pending, PendingSlot::Backoff { .. }) {
+                self.pending = PendingSlot::Idle;
+            }
+        }
+        self.desired = desired;
+    }
+
     pub fn visible(&self) -> bool {
-        self.desired || self.active.running().is_some() || self.pending.mode().is_some()
+        self.reachable() || self.pending.mode().is_some()
+    }
+
+    pub fn reachable(&self) -> bool {
+        self.desired || self.active.running().is_some()
     }
 
     // Preserve issued counters and authenticated high-water marks across
-    // registry eviction. An unauthenticated msg1 leaves no permanent entry.
+    // route withdrawals. An unauthenticated msg1 leaves no permanent entry.
     pub fn has_history(&self) -> bool {
         self.allocated_epoch != 0 || self.committed.is_some()
-    }
-
-    pub fn last_rx(&self) -> Option<Instant> {
-        self.active.running()?.traffic.last_rx()
     }
 
     pub fn traffic(&self) -> TrafficTotals {
@@ -275,7 +289,9 @@ impl Peer {
     }
 
     async fn dispatch(&mut self, cx: &Context) -> Result<()> {
-        if !matches!(self.pending, PendingSlot::Idle) {
+        // Losing the control path pauses new negotiations. The active data
+        // session keeps its own traffic, key expiry and carrier deadlines.
+        if !self.desired || !matches!(self.pending, PendingSlot::Idle) {
             return Ok(());
         }
         let active = self.active.running();
@@ -420,6 +436,7 @@ impl Peer {
                 ensure!(id.conn_gen > prev.conn_gen, "stale connection generation");
             }
         }
+        self.name = Some(negotiated.peer_cert.name().to_owned());
         if let Some(fin) = negotiated.fin.take() {
             cx.send(self.id, fin).await?;
         }
@@ -793,7 +810,8 @@ impl Peer {
             }
         }
         if timeout
-            || !carrier
+            || self.desired
+                && !carrier
                 && !unconfirmed
                 && now >= self.next_request
                 && matches!(self.pending, PendingSlot::Idle)
@@ -815,6 +833,27 @@ impl Peer {
         }
     }
 
+    pub fn node_info(&self, now: Instant) -> NodeInfo {
+        let active = self.active.running();
+        NodeInfo {
+            id: self.id,
+            name: self.name.clone().unwrap_or_default(),
+            routes: active
+                .map(|a| {
+                    a.session
+                        .peer_cert()
+                        .routes()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            last_seen_ms: active
+                .and_then(|a| a.traffic.last_rx())
+                .map_or(-1, |t| now.saturating_duration_since(t).as_millis() as i64),
+        }
+    }
+
     pub fn status(&self, now: Instant, dm: &TunManager) -> PeerInfo {
         let active = self.active.running();
         let cert = active.map(|a| a.session.peer_cert());
@@ -826,7 +865,9 @@ impl Peer {
             peer_id_hex: format!("{:016x}", self.id),
             peer_name: cert
                 .as_ref()
-                .map_or_else(String::new, |c| c.name().to_owned()),
+                .map(|c| c.name().to_owned())
+                .or_else(|| self.name.clone())
+                .unwrap_or_default(),
             cert_capabilities: cert.as_ref().map_or(0, |c| c.capabilities()),
             cert_not_after_unix_secs: cert.as_ref().map(|c| c.not_after()),
             interface: dm.interface(self.id),
@@ -846,7 +887,7 @@ impl Peer {
             mtu_state: mtu.map_or(cryonet_uapi::MtuState::Inactive, |m| m.state),
             sent: traffic.sent,
             received: traffic.received,
-            last_recv_ms: self.last_rx().map(age),
+            last_recv_ms: active.and_then(|a| a.traffic.last_rx()).map(age),
             last_rekey_ms: active.map(|a| age(a.session.tx().created_at)),
             local_path_gen: quality.local_path_gen,
             remote_path_gen: quality.remote_path_gen,
@@ -1006,6 +1047,7 @@ mod tests {
                 let traffic = Traffic::new();
                 let (tx, rx) = PathSender::attach(route.clone(), session.clone(), traffic.clone());
                 let peer = Peer {
+                    desired: true,
                     active: ActiveSlot::Running(Running {
                         _transport: Arc::new(transport),
                         route,
@@ -1036,10 +1078,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn authenticated_name_survives_failed_udp_probing_without_retaining_routes() -> Result<()>
+    {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let nodes = identities();
+                let [mut i, mut r] = running(&nodes).await?;
+                i.peer.reset(&i.cx).await?;
+                i.tick().await?;
+                r.deliver().await?;
+                i.deliver().await?;
+                advance(i.cx.timing.hard_timeout()).await;
+                i.tick().await?;
+                let node = i.peer.node_info(Instant::now());
+                assert_eq!(node.name, nodes[1].snapshot().cert.name());
+                assert_eq!(i.status().await.peer_name, node.name);
+                assert!(node.routes.is_empty());
+                assert_eq!(node.last_seen_ms, -1);
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn disconnect_keeps_peer_bytes_but_clears_path_diagnostics() -> Result<()> {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let [mut i, mut r] = running(&identities()).await?;
+                i.peer.set_desired(false);
                 advance(i.cx.timing.echo).await;
                 r.echo_to(&mut i).await?;
                 let connected = i.status().await;
@@ -1229,6 +1295,27 @@ mod tests {
                     assert_eq!((status.conn_gen, status.key_epoch), (Some(1), 2));
                     assert!(end.inbox.is_empty());
                 }
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_waits_for_the_control_route_while_data_keeps_flowing() -> Result<()> {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (nodes, renew) = renewable_identities();
+                let [mut i, mut r] = running(&nodes).await?;
+                i.peer.set_desired(false);
+                renew(&i.cx.identities);
+                i.cx.identities.reload().await?;
+                i.peer.revalidate(&i.cx).await?;
+                r.expect_silence(i.cx.timing.echo).await;
+                i.echo_to(&mut r).await?;
+
+                i.peer.set_desired(true);
+                i.tick().await?;
+                assert_eq!(r.expect_init(InPlaceRekey).await?.conn_gen, 1);
                 Ok(())
             })
             .await

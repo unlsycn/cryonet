@@ -10,7 +10,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     connection::IdentityStore,
-    fullmesh::{FullMeshHandle, registry::RegistryHandle},
+    fullmesh::FullMeshHandle,
     mesh::{MeshHandle, igp::IgpHandle},
     uapi::collect_stats,
 };
@@ -22,7 +22,6 @@ pub(crate) struct MetricsState {
     mesh: MeshHandle,
     igp: IgpHandle,
     fm: FullMeshHandle,
-    registry: RegistryHandle,
     info: DaemonInfo,
     started_at: Instant,
     identities: IdentityStore,
@@ -33,7 +32,6 @@ impl MetricsState {
         mesh: MeshHandle,
         igp: IgpHandle,
         fm: FullMeshHandle,
-        registry: RegistryHandle,
         info: DaemonInfo,
         started_at: Instant,
         identities: IdentityStore,
@@ -42,7 +40,6 @@ impl MetricsState {
             mesh,
             igp,
             fm,
-            registry,
             info,
             started_at,
             identities,
@@ -52,14 +49,7 @@ impl MetricsState {
     async fn render(&self) -> Result<String> {
         let fullmesh = self.fm.snapshot().await?;
         let uptime_ms = self.started_at.elapsed().as_millis() as u64;
-        let stats = collect_stats(
-            &self.mesh,
-            &self.igp,
-            fullmesh.stats,
-            &self.registry,
-            uptime_ms,
-        )
-        .await?;
+        let stats = collect_stats(&self.mesh, &self.igp, fullmesh.stats, uptime_ms).await?;
         let identity = self.identities.snapshot();
         Ok(render_metrics(
             &self.info,
@@ -375,19 +365,6 @@ fn render_metrics(
         fm.received,
     );
 
-    gauge(
-        &mut out,
-        "cryonet_registry_nodes",
-        "Nodes in the registry.",
-        stats.registry.nodes,
-    );
-    gauge(
-        &mut out,
-        "cryonet_registry_routes",
-        "Certified routes in the registry.",
-        stats.registry.routes,
-    );
-
     let _ = writeln!(
         out,
         "# HELP cryonet_peer_up Whether the full-mesh peer is connected."
@@ -631,7 +608,7 @@ fn escape_label(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cryonet_uapi::{FullMeshStats, IgpStats, MeshStats, RegistryStats};
+    use cryonet_uapi::{FullMeshStats, IgpStats, MeshStats};
 
     fn stats() -> Stats {
         Stats {
@@ -672,10 +649,6 @@ mod tests {
                 sent: 100,
                 received: 200,
             },
-            registry: RegistryStats {
-                nodes: 1,
-                routes: 2,
-            },
         }
     }
 
@@ -710,7 +683,6 @@ mod tests {
         assert!(out.contains("cryonet_build_info{"));
         assert!(out.contains("node_name=\"node\\\"a\""));
         assert!(out.contains("cryonet_mesh_routes 3"));
-        assert!(out.contains("cryonet_registry_routes 2"));
         assert!(out.contains("cryonet_fullmesh_sent_bytes_total 100"));
         assert!(out.contains("cryonet_uptime_seconds{"));
         assert!(out.contains("cryonet_cert_not_after_timestamp_seconds 10"));

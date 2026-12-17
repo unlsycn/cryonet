@@ -97,10 +97,6 @@ impl Timing {
         self.large * 6
     }
 
-    pub(crate) fn registry_protection(self) -> Duration {
-        self.echo * 4
-    }
-
     pub(crate) fn soft_timeout(self) -> Duration {
         self.echo * 5
     }

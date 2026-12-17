@@ -427,28 +427,35 @@ fn print_full_mesh_peers(status: FullMeshStatus, names: &HashMap<NodeId, String>
 }
 
 fn print_nodes(nodes: Vec<NodeInfo>) {
-    println!("REGISTRY NODES ({})", nodes.len());
+    println!("NODES ({})", nodes.len());
     if nodes.is_empty() {
         println!("  (none)");
         return;
     }
     let rows = nodes
-        .iter()
+        .into_iter()
         .map(|node| {
-            let id = format_node_id(node.id);
-            let label = if node.name.is_empty() {
-                id
-            } else {
-                format!("{} ({id})", node.name)
-            };
             vec![
-                label,
-                format_ms(node.last_seen_ms),
-                join_or_dash(&node.routes),
+                format_node_id(node.id),
+                if node.name.is_empty() {
+                    "—".to_owned()
+                } else {
+                    node.name
+                },
+                if node.last_seen_ms < 0 {
+                    "—".to_owned()
+                } else {
+                    format_ms(node.last_seen_ms)
+                },
+                if node.routes.is_empty() {
+                    "—".to_owned()
+                } else {
+                    node.routes.join(", ")
+                },
             ]
         })
         .collect::<Vec<_>>();
-    table(&["NODE", "LAST SEEN", "ROUTES"], &rows);
+    table(&["NODE ID", "NAME", "LAST RX", "ROUTES"], &rows);
 }
 
 fn print_servers(servers: Vec<ServerInfo>, names: &HashMap<NodeId, String>) {
@@ -591,11 +598,6 @@ fn print_stats(stats: Stats) {
             format_bytes(fullmesh.sent),
             format_bytes(fullmesh.received)
         ),
-    );
-    let registry = &stats.registry;
-    kv(
-        "REGISTRY",
-        format!("nodes {} · routes {}", registry.nodes, registry.routes),
     );
 }
 

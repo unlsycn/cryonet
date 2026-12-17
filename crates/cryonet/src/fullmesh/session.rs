@@ -238,7 +238,7 @@ pub(super) struct Negotiated {
     pub offers: Option<(ProbeOffer, ProbeOffer)>,
     epoch: Epoch,
     pub peer_boot_id: u64,
-    peer_cert: Arc<Certificate>,
+    pub peer_cert: Arc<Certificate>,
 }
 
 struct Epoch {

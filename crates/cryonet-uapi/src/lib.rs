@@ -141,6 +141,7 @@ pub struct NodeInfo {
     pub id: NodeId,
     pub name: String,
     pub routes: Vec<String>,
+    /// Milliseconds since the last packet received directly from this node, or -1 if unknown.
     pub last_seen_ms: i64,
 }
 
@@ -324,18 +325,11 @@ pub struct FullMeshStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegistryStats {
-    pub nodes: u64,
-    pub routes: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
     pub uptime_ms: u64,
     pub mesh: MeshStats,
     pub igp: IgpStats,
     pub fullmesh: FullMeshStats,
-    pub registry: RegistryStats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -9,7 +9,6 @@ pub(crate) mod fixtures;
 mod negotiation;
 pub(crate) mod path;
 pub(crate) mod peer;
-pub(crate) mod registry;
 pub(crate) mod session;
 pub(crate) mod tun;
 

@@ -1,20 +1,23 @@
 use std::{
     collections::HashMap,
     fmt::Debug,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::{Error, Result};
 use async_trait::async_trait;
 use cryonet_cert::{Certificate, Fingerprint};
-use cryonet_uapi::{LinkInfo, MeshStats};
+use cryonet_uapi::{LinkInfo, MeshStats, NodePage};
 use futures::future::join_all;
 use packet::{NodeId, Packet, PacketPayload, Payload};
 use sactor::sactor;
 use tokio::{
     select,
-    sync::{broadcast, mpsc, watch},
+    sync::{Notify, broadcast, mpsc, watch},
 };
 use tracing::{debug, error, warn};
 
@@ -51,6 +54,7 @@ pub(crate) struct Mesh {
     )>,
 
     mesh_event_tx: broadcast::Sender<MeshEvent>,
+    reachability_changed: Arc<Notify>,
 }
 
 #[async_trait]
@@ -214,6 +218,7 @@ impl Mesh {
             stats: MeshCounters::default(),
             dispatchees: Vec::new(),
             mesh_event_tx: broadcast::Sender::new(64),
+            reachability_changed: Arc::default(),
         });
         tokio::task::spawn_local(future);
         mesh
@@ -618,6 +623,7 @@ impl Mesh {
         });
 
         if is_new_neighbor {
+            self.reachability_changed.notify_one();
             let _ = self.mesh_event_tx.send(MeshEvent::LinkUp(dst));
         }
         true
@@ -631,6 +637,7 @@ impl Mesh {
         self.routes.retain(|_, &mut v| v != dst);
         self.received.remove(&dst);
         let _ = link.stop.send(true);
+        self.reachability_changed.notify_one();
         let _ = self.mesh_event_tx.send(MeshEvent::LinkDown(dst));
     }
 
@@ -738,12 +745,60 @@ impl Mesh {
             return;
         }
         debug!("Setting route: {dst:016x} via {next_hop:016x}");
-        self.routes.insert(dst, next_hop);
+        if self.routes.insert(dst, next_hop).is_none() {
+            self.reachability_changed.notify_one();
+        }
     }
 
     pub(crate) fn remove_route(&mut self, dst: NodeId) {
         debug!("Removing route to node {dst:016x}");
-        self.routes.remove(&dst);
+        if self.routes.remove(&dst).is_some() {
+            self.reachability_changed.notify_one();
+        }
+    }
+
+    pub(crate) fn reachability_changed(&self) -> Arc<Notify> {
+        self.reachability_changed.clone()
+    }
+
+    // Reliable control packets can use a direct link before IGP converges.
+    pub(crate) fn reachable_nodes(&self) -> HashMap<NodeId, Option<String>> {
+        let mut nodes: HashMap<_, _> = self.routes.keys().map(|&id| (id, None)).collect();
+        for (&id, link) in &self.links {
+            nodes.insert(
+                id,
+                link.identity
+                    .as_ref()
+                    .map(|p| p.peer_cert.name().to_owned()),
+            );
+        }
+        nodes.remove(&self.id);
+        nodes
+    }
+
+    pub(crate) fn include_link_info(&self, mut page: NodePage) -> NodePage {
+        let now = Instant::now();
+        for node in &mut page.nodes {
+            let Some(link) = self.links.get(&node.id) else {
+                continue;
+            };
+            let age = now.duration_since(link.last_recv).as_millis() as i64;
+            if node.last_seen_ms < 0 || age < node.last_seen_ms {
+                node.last_seen_ms = age;
+            }
+            // An active session certificate always supplies at least one route.
+            if node.routes.is_empty()
+                && let Some(peer) = &link.identity
+            {
+                node.routes = peer
+                    .peer_cert
+                    .routes()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+            }
+        }
+        page
     }
 
     pub(crate) fn get_routes(&self) -> HashMap<NodeId, NodeId> {
