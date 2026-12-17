@@ -55,7 +55,8 @@ in
               "--config"
               cfg.configFile
             ]
-            ++ cli.toCommandLineGNU { } cfg.settings
+            # The default float formatter rounds small positive weights to zero.
+            ++ cli.toCommandLineGNU { formatArg = builtins.toJSON; } cfg.settings
             ++ [
               config.services.cryonet.settings.ctl-path
               birdc

@@ -62,8 +62,37 @@ with lib;
     };
     settings = mkOption {
       description = "Numeric cryonet-costd options such as hop-cost, loss-weight and relay-penalty.";
-      type = types.attrsOf types.ints.unsigned;
       default = { };
+      type = types.submodule {
+        freeformType = types.attrsOf types.ints.unsigned;
+        options =
+          let
+            optionalArg =
+              type: description:
+              mkOption {
+                type = types.nullOr type;
+                default = null;
+                inherit description;
+              };
+          in
+          {
+            babel-hello-ms = mkOption {
+              type = types.addCheck types.ints.u32 (ms: ms > 0);
+              default = 1000;
+              description = "Babel hello interval in milliseconds.";
+            };
+            babel-limit = mkOption {
+              type = types.ints.between 1 16;
+              default = 12;
+              description = "Value of the limit directive in each generated Babel interface block.";
+            };
+
+            poll-ms = optionalArg types.ints.positive "Polling interval in ms, defaulting to half the live Echo interval.";
+            hop-cost = optionalArg types.numbers.nonnegative "Fixed cost added to each hop.";
+            loss-weight = optionalArg types.numbers.positive "Weight applied to the packet loss term.";
+            relay-penalty = optionalArg types.numbers.nonnegative "Additional cost applied to links on this node.";
+          };
+      };
     };
   };
 }
