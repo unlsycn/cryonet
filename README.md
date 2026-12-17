@@ -4,7 +4,7 @@
 
 Decentralized encrypted link layer for dynamic routing meshes.
 
-[Certificates](#certificates) · [Quick start](#quick-start) · [Routing](#routing) · [CLI](#cli) · [Build](#build)
+[Certificates](#certificates) · [Quick start](#quick-start) · [NixOS](#nixos) · [Routing](#routing) · [CLI](#cli) · [Build](#build)
 
 </div>
 
@@ -69,6 +69,38 @@ cryonet \
 ```
 
 Prefixing `--servers` with `<name>@` pins the expected certificate name of the bootstrap peer. At least one server in `--servers` must be reachable to join the control mesh.
+
+## NixOS
+
+Add `inputs.cryonet.url = "github:unlsycn/cryonet";` to your flake and include
+`cryonet.nixosModules.default` in the modules passed to `nixpkgs.lib.nixosSystem`.
+For the laptop in the quick start, add the following to `configuration.nix`.
+
+```nix
+{
+  services.cryonet = {
+    enable = true;
+    settings = {
+      ca = ./ca.crt;
+      cert = ./laptop.crt;
+      key = "/run/secrets/laptop.key";
+      network-cidr = [ "10.122.133.0/24" ];
+      servers = [ "seed@ws://seed.example.com:2333" ];
+      stun-servers = [ "stun:seed.example.com:3478" ];
+    };
+  };
+}
+```
+
+Keep the private key outside the Nix store and make it readable by the
+`cryonet` user before startup.
+Settings use long CLI option names without the leading `--`. Use lists for
+repeatable options.
+
+For dynamic Babel costs, also enable `services.bird.enable` and
+`services.cryonet-costd.enable`. Include
+`${config.services.cryonet-costd.configFile}` in your BIRD Babel configuration
+as described below. The module leaves routing policy and firewall rules to the host.
 
 ## Routing
 

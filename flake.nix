@@ -23,6 +23,13 @@
     };
   in flake-parts.lib.mkFlake { inherit inputs; } {
     systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
+    flake.nixosModules.default = {
+      imports = [
+        (import ./nixos/options.nix self)
+        ./nixos/cryonet.nix
+        ./nixos/costd.nix
+      ];
+    };
     perSystem = { self', pkgs, system, ... }: {
       _module.args.pkgs = import nixpkgs {
         inherit system;
