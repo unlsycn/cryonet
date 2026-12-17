@@ -26,7 +26,7 @@ typetag = "0.2.21"
 uuid = { version = "1.19.0", features = ["serde", "v4"] }
 cryonet-uapi = { path = "../cryonet-uapi" }
 cryonet-cert = { path = "../cryonet-cert" }
-snow = "0.10"
+snow = { version = "0.10", features = ["ring-resolver"] }
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.49.0", features = ["full"] }
 tun-rs = { version = "2.7.8", features = ["async"] }
