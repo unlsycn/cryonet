@@ -32,6 +32,7 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iperf3 nftables iproute2 iputils-ping procps python3
       - name: Run netns tests
         run: |
+          sudo timeout --kill-after=10 30 test/run-netns.sh test/uapi_netns.sh
           sudo COUNT=5 DELAY=0ms timeout --kill-after=10 300 test/run-netns.sh test/latency_control_netns.sh
           sudo COUNT=5 DELAY=0ms timeout --kill-after=10 300 test/run-netns.sh test/latency_tun_2node.sh
           sudo DURATION=2 SKIP_BASE=1 UDP=0 CPU1=0 CPU2=0 CPIC=0 CPIS=0 timeout --kill-after=10 300 test/run-netns.sh test/bw_tun_2node.sh
