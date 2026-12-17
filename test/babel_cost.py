@@ -744,18 +744,16 @@ def test_control():
     until("rekey via IGP", lambda: peer(*DIRECT)["key_epoch"] > before, 12)
     assert query("r1", "GetStats")["mesh"]["forwarded"] > forwarded
     delay("0ms")
-    log("5  Isolate all control links across soft rekey and registry expiry")
-    # Keep UDP intact on the healthy CT path. Test the direct data plane
-    # continuously for longer than both the soft rekey and registry TTL.
+    log("5  Keep UDP forwarding during a control outage and rekey on recovery")
     for n in HOSTS:
         nft(n, """add chain inet test outage { type filter hook output priority filter; }
 add rule inet test outage oifname "wan" ip protocol tcp drop""")
     until("no WS neighbors", lambda: all(not query(n, "GetLinks") for n in HOSTS))
     p = peer("ct", "lonicera")
     tun = json.loads(ns("ct", "ip", "-j", "link", "show", "cn-lonicera"))[0]["ifindex"]
-    seconds = (24 * HANDSHAKE + REKEY) // 1000 + 1
-    assert seconds * 1000 < 10 * REKEY
-    for _ in range(seconds):
+    # Span six soft rekey intervals while staying below the hard key lifetime.
+    end = monotonic() + 6 * REKEY / 1000
+    while monotonic() < end:
         ping("ct", "lonicera")
         sleep(.9)
     current = peer("ct", "lonicera")
@@ -766,6 +764,7 @@ add rule inet test outage oifname "wan" ip protocol tcp drop""")
         nft(n, "flush chain inet test outage")
     until("rekey after control recovery", lambda:
           peer("ct", "lonicera")["key_epoch"] > p["key_epoch"])
+    ping("ct", "lonicera")
     paths("r1")
 
 
@@ -776,10 +775,10 @@ def babel_via(n, remote, hop):
 
 def test_failover():
     log("4, 6  Kill R1, then R2, leaving direct data and lighthouse fallback")
+    directions = (DIRECT, DIRECT[::-1])
     for dead, via_node in [("r1", "r2"), ("r2", None)]:
         stop(dead, "cryonet", signal.SIGKILL)
         killed = monotonic()
-        directions = (DIRECT, DIRECT[::-1])
         until(f"Babel withdrawal of {dead}", lambda: all(
             babel_via(a, b, via_node or b) for a, b in directions), HELLO * 8 / 1000)
         selected = monotonic()
@@ -791,11 +790,16 @@ def test_failover():
         until(f"kernel withdrawal of {dead}", lambda: both(*DIRECT, via_node), 4)
         log(f"Kernel installed both routes {monotonic() - selected:.3f}s after Babel selection")
         paths(via_node, timeout=4)
+
+    def direct_igp():
+        return all(query(a, "GetRoutes").get(ids[b]) == ids[b] for a, b in directions)
+
+    until("direct IGP routes after relay loss", direct_igp)
     before = peer(*DIRECT)
-    sleep(24 * HANDSHAKE / 1000 + 1)
-    after = peer(*DIRECT)
-    assert query("cmcc", "GetRoutes").get(ids["lonicera"]) == ids["lonicera"]
-    assert after["conn_gen"] == before["conn_gen"] and after["key_epoch"] > before["key_epoch"]
+    until("direct rekey after relay loss", lambda: all(
+        peer(a, b)["key_epoch"] > before["key_epoch"] for a, b in directions), 12)
+    assert peer(*DIRECT)["conn_gen"] == before["conn_gen"]
+    assert direct_igp()
     paths()
 
 
