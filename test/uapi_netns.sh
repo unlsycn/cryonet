@@ -15,8 +15,8 @@ source "$ROOT/test/cert-netns-lib.sh"
 init_test_ca "$CERT_DIR"
 issue_test_node "$CERT_DIR" node1 10.100.0.1
 chown -R 65534:65534 "$CERT_DIR"
-install -d -o 65534 -g 65534 -m 0710 "$OUT/control"
-socket="$OUT/control/node.ctl"
+install -d -o 65534 -g 65534 -m 0710 "$OUT/runtime/cryonet"
+socket="$OUT/runtime/cryonet/cryonet.ctl"
 
 unshare -nm bash -eu -c '
     mount -t tmpfs tmpfs /tmp
@@ -32,11 +32,19 @@ for _ in {1..100}; do [[ -S $socket ]] && break; sleep .05; done
 [[ -S $socket ]]
 
 umask 0077
-unset TMPDIR
-if setpriv --reuid=65533 --regid=65533 --clear-groups "$CRYOC" -c "$socket" info; then
+unset TMPDIR CTL_PATH XDG_RUNTIME_DIR
+ln -s "$OUT/runtime/cryonet" /run/cryonet
+setpriv --reuid=65533 --regid=65533 --groups=65534 "$CRYOC" links
+if error=$(setpriv --reuid=65533 --regid=65533 --clear-groups "$CRYOC" info 2>&1); then
     echo "unauthorized client could access UAPI" >&2
     exit 1
 fi
+[[ $error == *"/run/cryonet/cryonet.ctl"* && $error == *"Permission denied"* ]]
+
+# A private system directory must not hide an accessible user socket.
+unlink /run/cryonet
+mkdir -m 0700 /run/cryonet
+XDG_RUNTIME_DIR="$OUT/runtime" setpriv --reuid=65533 --regid=65534 --clear-groups "$CRYOC" info
 
 setpriv --reuid=65533 --regid=65534 --clear-groups python3 - "$socket" "$CRYOC" <<'PY'
 import json

@@ -3,12 +3,12 @@ mod cert;
 use std::{
     collections::HashMap,
     env::var,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use clap_num::maybe_hex;
 use cryonet_cert::format_node_id;
@@ -81,24 +81,26 @@ fn node_label(names: &HashMap<NodeId, String>, node: NodeId) -> String {
     }
 }
 
-fn send_request(path: &Path, request: CryonetUapi) -> Result<CryonetUapi> {
+fn send_request(path: &Path, request: &CryonetUapi) -> io::Result<CryonetUapi> {
     let timeout = match request {
         CryonetUapi::Ping(_) => Duration::from_secs(65),
         _ => Duration::from_secs(10),
     };
-    match transport::request(path, &request, timeout) {
-        Ok(CryonetUapi::Error(message)) => bail!("{message}"),
-        Ok(response) => Ok(response),
+    match transport::request(path, request, timeout) {
+        Ok(CryonetUapi::Error(message)) => Err(io::Error::other(message)),
         Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-            bail!("timed out waiting for a response from the daemon")
+            Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out waiting for a response from the daemon",
+            ))
         }
-        Err(e) => Err(e.into()),
+        result => result,
     }
 }
 
 // Names are optional labels. If lookup fails, show the result with node IDs.
 fn fetch_names(path: &Path) -> HashMap<NodeId, String> {
-    match send_request(path, CryonetUapi::GetNodeNames) {
+    match send_request(path, &CryonetUapi::GetNodeNames) {
         Ok(CryonetUapi::GetNodeNamesResponse(entries)) => entries
             .into_iter()
             .map(|NodeName(id, name)| (id, name))
@@ -644,16 +646,34 @@ fn parse_node_id(value: &str) -> Result<NodeId, String> {
     }
 }
 
-fn resolve_ctl_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
+fn initial_request(
+    explicit: Option<PathBuf>,
+    request: &CryonetUapi,
+) -> Result<(PathBuf, CryonetUapi)> {
     if let Some(path) = explicit {
-        return Ok(path);
+        let response = send_request(&path, request)
+            .with_context(|| format!("querying Cryonet control socket {}", path.display()))?;
+        return Ok((path, response));
     }
     let mut candidates = vec![PathBuf::from("/run/cryonet/cryonet.ctl")];
     if let Ok(dir) = var("XDG_RUNTIME_DIR") {
         candidates.push(PathBuf::from(dir).join("cryonet").join("cryonet.ctl"));
     }
-    if let Some(path) = candidates.iter().find(|path| path.exists()) {
-        return Ok(path.clone());
+    // A private system socket can coexist with a per-user daemon.
+    let mut denied = None;
+    for path in &candidates {
+        match send_request(path, request) {
+            Ok(response) => return Ok((path.clone(), response)),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                denied.get_or_insert((path, e));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if let Some((path, e)) = denied {
+        return Err(e)
+            .with_context(|| format!("accessing Cryonet control socket {}", path.display()));
     }
     bail!(
         "no Cryonet control socket found, tried: {}",
@@ -680,9 +700,8 @@ fn main() -> Result<()> {
         Subcommand::Servers => CryonetUapi::GetServers,
         Subcommand::Ping { node_id } => CryonetUapi::Ping(node_id),
     };
-    let ctl_path = resolve_ctl_path(args.ctl_path)?;
     let time = Instant::now();
-    let response = send_request(&ctl_path, request)?;
+    let (ctl_path, response) = initial_request(args.ctl_path, &request)?;
     match response {
         CryonetUapi::GetLinksResponse(links) => print_links(links, &fetch_names(&ctl_path)),
         CryonetUapi::GetRoutesResponse(routes) => print_routes(routes, &fetch_names(&ctl_path)),
@@ -705,7 +724,7 @@ fn main() -> Result<()> {
             let mut cursor = first.next;
             while let Some(after) = cursor {
                 let request = CryonetUapi::GetNodes { after: Some(after) };
-                let CryonetUapi::GetNodesResponse(page) = send_request(&ctl_path, request)? else {
+                let CryonetUapi::GetNodesResponse(page) = send_request(&ctl_path, &request)? else {
                     bail!("expected another page of nodes");
                 };
                 nodes.extend(page.nodes);
